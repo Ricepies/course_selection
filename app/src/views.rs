@@ -335,7 +335,14 @@ pub fn admin_page(
                             tr {
                                 td { strong { (name) } }
                                 td { (count) }
-                                td { a href=(format!("/admin/tag/{id}")) { "Open plan →" } }
+                                td {
+                                    div .row-form {
+                                        a href=(format!("/admin/tag/{id}")) { "Open plan →" }
+                                        form method="post" action=(format!("/admin/tag/{id}/delete")) .inline {
+                                            button .linkbtn type="submit" { "Delete" }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -362,7 +369,12 @@ pub fn admin_page(
                             tr {
                                 td { code { (sno) } }
                                 td { (name) }
-                                td { (format!("{:.2}", gpa)) }
+                                td {
+                                    form method="post" action=(format!("/admin/student/{sid}/gpa")) .inline-num-form {
+                                        input .num-input type="number" name="gpa" min="0" max="5" step="0.01" value=(format!("{:.2}", gpa)) aria-label=(format!("GPA for {name}"));
+                                        button .linkbtn type="submit" { "Save" }
+                                    }
+                                }
                                 td { (taglist) }
                                 td {
                                     form method="post" action=(format!("/admin/student/{sid}/tag")) .row-form {
@@ -400,13 +412,19 @@ pub fn admin_page(
                         th { "Time" } th { "Seats" }
                     } }
                     tbody {
-                        @for (_id, code, title, teacher, when, taken, cap) in sections {
+                        @for (sec_id, code, title, teacher, when, taken, cap) in sections {
                             tr {
                                 td { code { (code) } }
                                 td { (title) }
                                 td { (teacher) }
                                 td { (when) }
-                                td { (taken) " / " (cap) }
+                                td {
+                                    form method="post" action=(format!("/admin/section/{sec_id}/capacity")) .inline-num-form {
+                                        span { (taken) " / " }
+                                        input .num-input type="number" name="capacity" min=(taken) value=(cap) aria-label=(format!("Capacity for {code}"));
+                                        button .linkbtn type="submit" { "Save" }
+                                    }
+                                }
                             }
                         }
                     }

@@ -4,7 +4,7 @@ use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use axum::{Form, Router};
+use axum::{Form, Json, Router};
 use maud::Markup;
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -75,11 +75,17 @@ pub fn router(state: Shared) -> Router {
         .route("/admin", get(admin_home))
         .route("/admin/tag", post(create_tag))
         .route("/admin/tag/{id}", get(tag_plan))
+        .route("/admin/tag/{id}/delete", post(delete_tag))
         .route("/admin/tag/{id}/plan/add", post(plan_add))
         .route("/admin/tag/{id}/plan/batch", post(plan_batch))
         .route("/admin/tag/{id}/plan/remove", post(plan_remove))
         .route("/admin/student/{id}/tag", post(student_add_tag))
         .route("/admin/student/{id}/tag/remove", post(student_remove_tag))
+        .route("/admin/student/{id}/gpa", post(student_update_gpa))
+        .route("/admin/section/{id}/capacity", post(section_update_capacity))
+        .route("/healthz", get(healthz))
+        .route("/api/sections", get(api_sections))
+        .route("/api/me/schedule", get(api_my_schedule))
         .with_state(state)
 }
 
@@ -200,12 +206,20 @@ async fn enroll(headers: HeaderMap, State(st): State<Shared>, Form(f): Form<Enro
     // Request id derived from student+section: a retried form post is the same
     // request, so it must not consume a second seat. The DB enforces this too.
     let req_id = format!("{sid}:{}", f.section_id);
-    let outcome = {
+    let result = {
         let mut conn = st.db.lock().unwrap();
-        db::try_enroll(&mut conn, sid, f.section_id, &req_id).unwrap_or(Outcome::SoldOut)
+        db::try_enroll(&mut conn, sid, f.section_id, &req_id)
     };
-    let kind = if outcome == Outcome::Granted { "ok" } else { "warn" };
-    flash(&st, &headers, kind, outcome.message());
+    match result {
+        Ok(outcome) => {
+            let kind = if outcome == Outcome::Granted { "ok" } else { "warn" };
+            flash(&st, &headers, kind, outcome.message());
+        }
+        Err(e) => {
+            tracing::error!("enroll failed for student={sid} section={}: {e}", f.section_id);
+            flash(&st, &headers, "warn", "A database error prevented enrollment. Please retry.");
+        }
+    }
     redirect("/student")
 }
 
@@ -216,14 +230,17 @@ async fn drop_section(headers: HeaderMap, State(st): State<Shared>, Form(f): For
     let Some(sid) = sess.student_id else {
         return redirect("/admin");
     };
-    let ok = {
+    let result = {
         let mut conn = st.db.lock().unwrap();
-        db::drop_enrollment(&mut conn, sid, f.section_id).unwrap_or(false)
+        db::drop_enrollment(&mut conn, sid, f.section_id)
     };
-    if ok {
-        flash(&st, &headers, "ok", "Dropped. The seat has been returned.");
-    } else {
-        flash(&st, &headers, "warn", "You were not enrolled in that section.");
+    match result {
+        Ok(true) => flash(&st, &headers, "ok", "Dropped. The seat has been returned."),
+        Ok(false) => flash(&st, &headers, "warn", "You were not enrolled in that section."),
+        Err(e) => {
+            tracing::error!("drop failed for student={sid} section={}: {e}", f.section_id);
+            flash(&st, &headers, "warn", "A database error prevented dropping. Please retry.");
+        }
     }
     redirect("/student")
 }
@@ -335,14 +352,37 @@ async fn create_tag(headers: HeaderMap, State(st): State<Shared>, Form(f): Form<
     if require_admin(&headers, &st).is_none() {
         return redirect("/login");
     }
+    let name = f.name.trim();
+    if name.is_empty() {
+        flash(&st, &headers, "warn", "Cohort name cannot be empty.");
+        return redirect("/admin");
+    }
     let conn = st.db.lock().unwrap();
     match conn.execute(
         "INSERT INTO tags (name, description) VALUES (?1, ?2)",
-        rusqlite::params![f.name.trim(), f.description.trim()],
+        rusqlite::params![name, f.description.trim()],
     ) {
-        Ok(_) => flash(&st, &headers, "ok", format!("Cohort “{}” created.", f.name.trim())),
+        Ok(_) => flash(&st, &headers, "ok", format!("Cohort “{name}” created.")),
         Err(_) => flash(&st, &headers, "warn", "A cohort with that name already exists."),
     }
+    redirect("/admin")
+}
+
+async fn delete_tag(
+    headers: HeaderMap,
+    State(st): State<Shared>,
+    Path(id): Path<i64>,
+) -> Response {
+    if require_admin(&headers, &st).is_none() {
+        return redirect("/login");
+    }
+    let conn = st.db.lock().unwrap();
+    match db::delete_tag(&conn, id) {
+        Ok(true) => flash(&st, &headers, "ok", "Cohort deleted."),
+        Ok(false) => flash(&st, &headers, "warn", "Cohort not found."),
+        Err(e) => flash(&st, &headers, "warn", format!("Could not delete cohort: {e}")),
+    }
+    drop(conn);
     redirect("/admin")
 }
 
@@ -431,6 +471,14 @@ async fn plan_add(
     let kind = if f.kind == "elective" { "elective" } else { "required" };
     let quota = if kind == "elective" { f.quota.unwrap_or(0) } else { 0 };
     let min_gpa = if kind == "elective" { f.min_gpa.unwrap_or(0.0) } else { 0.0 };
+    if quota < 0 {
+        flash(&st, &headers, "warn", "Quota must be 0 or greater.");
+        return redirect(&format!("/admin/tag/{id}"));
+    }
+    if !(0.0..=5.0).contains(&min_gpa) || min_gpa.is_nan() {
+        flash(&st, &headers, "warn", "Minimum GPA must be between 0.00 and 5.00.");
+        return redirect(&format!("/admin/tag/{id}"));
+    }
     let conn = st.db.lock().unwrap();
     match conn.execute(
         "INSERT OR REPLACE INTO tag_plan (tag_id, section_id, kind, quota, min_gpa)
@@ -541,4 +589,173 @@ async fn student_remove_tag(
     flash(&st, &headers, "ok", "Student removed from the cohort.");
     drop(conn);
     redirect("/admin")
+}
+
+#[derive(Deserialize)]
+struct UpdateGpaForm {
+    gpa: f64,
+}
+
+async fn student_update_gpa(
+    headers: HeaderMap,
+    State(st): State<Shared>,
+    Path(sid): Path<i64>,
+    Form(f): Form<UpdateGpaForm>,
+) -> Response {
+    if require_admin(&headers, &st).is_none() {
+        return redirect("/login");
+    }
+    if !(0.0..=5.0).contains(&f.gpa) || f.gpa.is_nan() {
+        flash(&st, &headers, "warn", "GPA must be between 0.00 and 5.00.");
+        return redirect("/admin");
+    }
+    let conn = st.db.lock().unwrap();
+    match db::update_student_gpa(&conn, sid, f.gpa) {
+        Ok(true) => flash(&st, &headers, "ok", format!("Updated GPA to {:.2}.", f.gpa)),
+        Ok(false) => flash(&st, &headers, "warn", "Student not found or invalid GPA."),
+        Err(e) => flash(&st, &headers, "warn", format!("Could not update GPA: {e}")),
+    }
+    drop(conn);
+    redirect("/admin")
+}
+
+#[derive(Deserialize)]
+struct UpdateCapacityForm {
+    capacity: i64,
+}
+
+async fn section_update_capacity(
+    headers: HeaderMap,
+    State(st): State<Shared>,
+    Path(sec_id): Path<i64>,
+    Form(f): Form<UpdateCapacityForm>,
+) -> Response {
+    if require_admin(&headers, &st).is_none() {
+        return redirect("/login");
+    }
+    if f.capacity < 0 {
+        flash(&st, &headers, "warn", "Capacity must be 0 or greater.");
+        return redirect("/admin");
+    }
+    let conn = st.db.lock().unwrap();
+    match db::update_section_capacity(&conn, sec_id, f.capacity) {
+        Ok(true) => flash(&st, &headers, "ok", format!("Updated section capacity to {}.", f.capacity)),
+        Ok(false) => flash(
+            &st,
+            &headers,
+            "warn",
+            "Could not update capacity (section missing or below currently enrolled count).",
+        ),
+        Err(e) => flash(&st, &headers, "warn", format!("Could not update capacity: {e}")),
+    }
+    drop(conn);
+    redirect("/admin")
+}
+
+// ------------------------------------------------------------ health & API
+
+async fn healthz(State(st): State<Shared>) -> Response {
+    let conn = st.db.lock().unwrap();
+    match db::check_invariant(&conn) {
+        Ok(bad) if bad.is_empty() => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "invariant_ok": true,
+                "violations": [],
+            })),
+        )
+            .into_response(),
+        Ok(bad) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "degraded",
+                "invariant_ok": false,
+                "violations": bad,
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "error",
+                "invariant_ok": false,
+                "error": e.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_sections(headers: HeaderMap, State(st): State<Shared>) -> Response {
+    let Some(sess) = current(&headers, &st) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "authentication required" })),
+        )
+            .into_response();
+    };
+    let conn = st.db.lock().unwrap();
+    if sess.role == "admin" {
+        match db::all_sections_summary(&conn) {
+            Ok(list) => Json(serde_json::json!({ "sections": list })).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        }
+    } else if let Some(sid) = sess.student_id {
+        match db::offered_sections(&conn, sid) {
+            Ok(list) => Json(serde_json::json!({ "sections": list })).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        }
+    } else {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "no student profile" })),
+        )
+            .into_response()
+    }
+}
+
+async fn api_my_schedule(headers: HeaderMap, State(st): State<Shared>) -> Response {
+    let Some(sess) = current(&headers, &st) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "authentication required" })),
+        )
+            .into_response();
+    };
+    let Some(sid) = sess.student_id else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "student account required" })),
+        )
+            .into_response();
+    };
+    let conn = st.db.lock().unwrap();
+    match db::enrolled_sections(&conn, sid) {
+        Ok(list) => {
+            let total_credits: i64 = list.iter().map(|s| s.credits).sum();
+            let quota = db::elective_quota(&conn, sid).unwrap_or(0);
+            let electives_used = db::elective_count(&conn, sid).unwrap_or(0);
+            Json(serde_json::json!({
+                "enrolled": list,
+                "total_credits": total_credits,
+                "elective_quota": quota,
+                "electives_used": electives_used,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }

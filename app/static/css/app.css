@@ -592,3 +592,28 @@ md-select-option {
   border-color: var(--md-sys-color-primary);
 }
 .batch-form md-filled-button { align-self: flex-start; }
+
+/* ----------------------------------------------------- inline editors */
+
+.inline-num-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+.num-input {
+  width: 72px;
+  font: inherit;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  padding: 4px 6px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-small);
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface);
+}
+.num-input:focus {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 0;
+  border-color: var(--md-sys-color-primary);
+}

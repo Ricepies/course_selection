@@ -255,3 +255,174 @@ async fn admin_can_remove_student_from_cohort() {
     let home = request(&srv.addr, "GET", "/student", Some(&alice_cookie), None).await;
     assert!(!home.body.contains("CS101"));
 }
+
+#[tokio::test]
+async fn healthz_and_json_api_work() {
+    let srv = spawn_server("api").await;
+
+    // Health endpoint is public.
+    let h = request(&srv.addr, "GET", "/healthz", None, None).await;
+    assert_eq!(h.status, 200);
+    let hj: serde_json::Value = serde_json::from_str(&h.body).unwrap();
+    assert_eq!(hj["status"], "ok");
+    assert_eq!(hj["invariant_ok"], true);
+
+    // API endpoints require authentication.
+    let unauth = request(&srv.addr, "GET", "/api/sections", None, None).await;
+    assert_eq!(unauth.status, 401);
+    let unauth_sched = request(&srv.addr, "GET", "/api/me/schedule", None, None).await;
+    assert_eq!(unauth_sched.status, 401);
+
+    // Student sees offered sections and schedule JSON.
+    let (_lr, cookie) = login(&srv.addr, "alice", "student123").await;
+    let secs = request(&srv.addr, "GET", "/api/sections", Some(&cookie), None).await;
+    assert_eq!(secs.status, 200);
+    let sj: serde_json::Value = serde_json::from_str(&secs.body).unwrap();
+    assert!(sj["sections"].as_array().unwrap().len() >= 5);
+
+    let _ = request(&srv.addr, "POST", "/enroll", Some(&cookie), Some("section_id=1")).await;
+    let sched = request(&srv.addr, "GET", "/api/me/schedule", Some(&cookie), None).await;
+    assert_eq!(sched.status, 200);
+    let scj: serde_json::Value = serde_json::from_str(&sched.body).unwrap();
+    assert_eq!(scj["enrolled"].as_array().unwrap().len(), 1);
+    assert_eq!(scj["total_credits"], 4);
+
+    // Admin sees all sections summary with remaining seats.
+    let (_alr, admin_cookie) = login(&srv.addr, "admin", "admin123").await;
+    let asecs = request(&srv.addr, "GET", "/api/sections", Some(&admin_cookie), None).await;
+    assert_eq!(asecs.status, 200);
+    let asj: serde_json::Value = serde_json::from_str(&asecs.body).unwrap();
+    assert!(asj["sections"].as_array().unwrap().len() >= 8);
+}
+
+#[tokio::test]
+async fn admin_gpa_capacity_and_tag_delete() {
+    let srv = spawn_server("admin_crud").await;
+    let (_lr, admin_cookie) = login(&srv.addr, "admin", "admin123").await;
+
+    // Enroll Alice in section 1 so taken=1.
+    let (_alr, alice_cookie) = login(&srv.addr, "alice", "student123").await;
+    let _ = request(&srv.addr, "POST", "/enroll", Some(&alice_cookie), Some("section_id=1")).await;
+
+    // Refuses shrinking capacity below taken=1.
+    let r = request(&srv.addr, "POST", "/admin/section/1/capacity", Some(&admin_cookie), Some("capacity=0")).await;
+    assert_eq!(r.status, 303);
+    let admin = request(&srv.addr, "GET", "/admin", Some(&admin_cookie), None).await;
+    assert!(admin.body.contains("below currently enrolled count"));
+
+    // Accepts raising/setting capacity >= taken.
+    let r = request(&srv.addr, "POST", "/admin/section/1/capacity", Some(&admin_cookie), Some("capacity=25")).await;
+    assert_eq!(r.status, 303);
+    let admin = request(&srv.addr, "GET", "/admin", Some(&admin_cookie), None).await;
+    assert!(admin.body.contains("Updated section capacity to 25."));
+
+    // Rejects invalid GPA.
+    let r = request(&srv.addr, "POST", "/admin/student/4/gpa", Some(&admin_cookie), Some("gpa=9.9")).await;
+    assert_eq!(r.status, 303);
+    let admin = request(&srv.addr, "GET", "/admin", Some(&admin_cookie), None).await;
+    assert!(admin.body.contains("GPA must be between 0.00 and 5.00."));
+
+    // Updates GPA cleanly.
+    let r = request(&srv.addr, "POST", "/admin/student/4/gpa", Some(&admin_cookie), Some("gpa=3.75")).await;
+    assert_eq!(r.status, 303);
+    let admin = request(&srv.addr, "GET", "/admin", Some(&admin_cookie), None).await;
+    assert!(admin.body.contains("Updated GPA to 3.75."));
+
+    // Empty cohort name rejected.
+    let r = request(&srv.addr, "POST", "/admin/tag", Some(&admin_cookie), Some("name=%20%20")).await;
+    assert_eq!(r.status, 303);
+    let admin = request(&srv.addr, "GET", "/admin", Some(&admin_cookie), None).await;
+    assert!(admin.body.contains("Cohort name cannot be empty."));
+
+    // Create and delete cohort 3.
+    let _ = request(&srv.addr, "POST", "/admin/tag", Some(&admin_cookie), Some("name=TempCohort")).await;
+    let r = request(&srv.addr, "POST", "/admin/tag/3/delete", Some(&admin_cookie), Some("")).await;
+    assert_eq!(r.status, 303);
+    let admin = request(&srv.addr, "GET", "/admin", Some(&admin_cookie), None).await;
+    assert!(admin.body.contains("Cohort deleted."));
+}
+
+#[tokio::test]
+async fn concurrent_enroll_never_oversells() {
+    let db_path = std::env::temp_dir().join(format!(
+        "course_select_race_{}_{}.db",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let database = db::open(db_path.to_str().unwrap()).expect("open db");
+    let cap = 3i64;
+    let num_students = 16usize;
+
+    // Seed 16 students and 1 section with capacity 3.
+    let sec_id = {
+        let mut conn = database.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute("INSERT INTO courses (code, title, credits) VALUES ('RACE101', 'Race Test', 3)", []).unwrap();
+        let cid = tx.last_insert_rowid();
+        tx.execute("INSERT INTO teachers (name) VALUES ('Dr. Race')", []).unwrap();
+        let tid = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO sections (course_id, teacher_id, capacity, location, day, period_lo, period_hi, week_lo, week_hi, week_mask)
+             VALUES (?1, ?2, ?3, 'Arena', 0, 1, 2, 1, 16, 65535)",
+            rusqlite::params![cid, tid, cap],
+        ).unwrap();
+        let sec = tx.last_insert_rowid();
+        tx.execute("INSERT INTO tags (name) VALUES ('RACE')", []).unwrap();
+        let tag_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO tag_plan (tag_id, section_id, kind) VALUES (?1, ?2, 'required')",
+            rusqlite::params![tag_id, sec],
+        ).unwrap();
+        for i in 0..num_students {
+            tx.execute(
+                "INSERT INTO users (username, pw_hash, role, display_name) VALUES (?1, 'x', 'student', ?2)",
+                rusqlite::params![format!("racer{i}"), format!("Racer {i}")],
+            ).unwrap();
+            let uid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO students (user_id, student_no, gpa) VALUES (?1, ?2, 4.0)",
+                rusqlite::params![uid, format!("R{i:03}")],
+            ).unwrap();
+            let sid = tx.last_insert_rowid();
+            tx.execute("INSERT INTO student_tags (student_id, tag_id) VALUES (?1, ?2)", rusqlite::params![sid, tag_id]).unwrap();
+        }
+        tx.commit().unwrap();
+        sec
+    };
+
+    let barrier = Arc::new(std::sync::Barrier::new(num_students));
+    let mut handles = Vec::new();
+    for i in 0..num_students {
+        let db_clone = database.clone();
+        let b = barrier.clone();
+        let sid = (i + 1) as i64;
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            let mut conn = db_clone.lock().unwrap();
+            db::try_enroll(&mut conn, sid, sec_id, &format!("race-{i}")).unwrap()
+        }));
+    }
+
+    let mut granted = 0;
+    let mut sold_out = 0;
+    for h in handles {
+        match h.join().unwrap() {
+            db::Outcome::Granted => granted += 1,
+            db::Outcome::SoldOut => sold_out += 1,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    assert_eq!(granted, cap as usize);
+    assert_eq!(sold_out, num_students - cap as usize);
+    {
+        let conn = database.lock().unwrap();
+        let taken: i64 = conn.query_row("SELECT taken FROM sections WHERE id = ?1", [sec_id], |r| r.get(0)).unwrap();
+        assert_eq!(taken, cap);
+        assert!(db::check_invariant(&conn).unwrap().is_empty());
+    }
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+}

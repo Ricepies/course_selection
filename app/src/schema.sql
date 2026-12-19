@@ -77,13 +77,14 @@ CREATE TABLE IF NOT EXISTS sections (
     -- Week range and parity. odd=1/even=1/both=1 is enforced in code; storing
     -- three flags keeps the SQL readable and the mask computable.
     week_lo     INTEGER NOT NULL CHECK (week_lo >= 1),
-    week_hi     INTEGER NOT NULL CHECK (week_hi <= 64),
+    week_hi     INTEGER NOT NULL CHECK (week_hi <= 64 AND week_hi >= week_lo),
     weeks_odd   INTEGER NOT NULL DEFAULT 1 CHECK (weeks_odd IN (0,1)),
     weeks_even  INTEGER NOT NULL DEFAULT 1 CHECK (weeks_even IN (0,1)),
     -- Precomputed u64 week mask. This is the hot-path representation: the
     -- conflict check is a single AND. Kept in the row so no per-request
     -- computation is needed.
     week_mask   INTEGER NOT NULL DEFAULT 0,
+    CHECK (weeks_odd = 1 OR weeks_even = 1),
     CHECK (taken <= capacity)
 );
 

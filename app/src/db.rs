@@ -596,6 +596,94 @@ pub fn recent_decisions(conn: &Connection, limit: i64) -> rusqlite::Result<Vec<D
     Ok(rows)
 }
 
+/// Update a section's capacity, refusing to shrink it below currently taken seats.
+/// Returns `Ok(true)` if updated, `Ok(false)` if not found or `capacity < taken`.
+pub fn update_section_capacity(conn: &Connection, section_id: i64, new_cap: i64) -> rusqlite::Result<bool> {
+    if new_cap < 0 {
+        return Ok(false);
+    }
+    let n = conn.execute(
+        "UPDATE sections SET capacity = ?1 WHERE id = ?2 AND ?1 >= taken",
+        params![new_cap, section_id],
+    )?;
+    Ok(n > 0)
+}
+
+/// Update a student's GPA on the 0..5 scale.
+pub fn update_student_gpa(conn: &Connection, student_id: i64, new_gpa: f64) -> rusqlite::Result<bool> {
+    if !(0.0..=5.0).contains(&new_gpa) || new_gpa.is_nan() {
+        return Ok(false);
+    }
+    let n = conn.execute(
+        "UPDATE students SET gpa = ?1 WHERE id = ?2",
+        params![new_gpa, student_id],
+    )?;
+    Ok(n > 0)
+}
+
+/// Delete a cohort tag (cascades to `student_tags` and `tag_plan`).
+pub fn delete_tag(conn: &Connection, tag_id: i64) -> rusqlite::Result<bool> {
+    let n = conn.execute("DELETE FROM tags WHERE id = ?1", params![tag_id])?;
+    Ok(n > 0)
+}
+
+/// Summary row for the read-only `/api/sections` JSON endpoint (admin view).
+#[derive(Debug, Serialize, Clone)]
+pub struct SectionSummary {
+    pub section_id: i64,
+    pub course_code: String,
+    pub course_title: String,
+    pub teacher: String,
+    pub location: String,
+    pub day: u8,
+    pub period_lo: u8,
+    pub period_hi: u8,
+    pub week_lo: u32,
+    pub week_hi: u32,
+    pub weeks_odd: bool,
+    pub weeks_even: bool,
+    pub capacity: i64,
+    pub taken: i64,
+    pub remaining: i64,
+}
+
+pub fn all_sections_summary(conn: &Connection) -> rusqlite::Result<Vec<SectionSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, c.code, c.title, t.name, s.location,
+                s.day, s.period_lo, s.period_hi,
+                s.week_lo, s.week_hi, s.weeks_odd, s.weeks_even,
+                s.capacity, s.taken
+           FROM sections s
+           JOIN courses c ON c.id = s.course_id
+           JOIN teachers t ON t.id = s.teacher_id
+          ORDER BY c.code, s.id",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let cap: i64 = r.get(12)?;
+            let taken: i64 = r.get(13)?;
+            Ok(SectionSummary {
+                section_id: r.get(0)?,
+                course_code: r.get(1)?,
+                course_title: r.get(2)?,
+                teacher: r.get(3)?,
+                location: r.get(4)?,
+                day: r.get(5)?,
+                period_lo: r.get(6)?,
+                period_hi: r.get(7)?,
+                week_lo: r.get(8)?,
+                week_hi: r.get(9)?,
+                weeks_odd: r.get::<_, i64>(10)? == 1,
+                weeks_even: r.get::<_, i64>(11)? == 1,
+                capacity: cap,
+                taken,
+                remaining: cap - taken,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
