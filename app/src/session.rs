@@ -1,0 +1,101 @@
+//! Session handling.
+//!
+//! Cookie-based sessions held in memory. A session is an opaque random token
+//! mapped to a user id. In-memory is the right call here: sessions are cheap,
+//! and losing them on restart only means students log in again. Persisting
+//! sessions to the same SQLite file would put a write on every request, which
+//! is exactly the coupling this design avoids elsewhere.
+
+use rand::RngCore;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub user_id: i64,
+    pub username: String,
+    pub display_name: String,
+    pub role: String,
+    /// For students, the `students.id`. None for admins.
+    pub student_id: Option<i64>,
+}
+
+struct SessionState {
+    /// The session itself.
+    session: Session,
+    /// A one-shot message to show on the next page render for this session.
+    /// Stored per-session (not thread-local) because the POST handler that sets
+    /// it and the GET handler that renders it are not guaranteed to run on the
+    /// same worker thread. A thread-local flash is silently lost under a
+    /// multi-threaded runtime -- which is exactly the bug this replaced.
+    flash: Option<(String, String)>,
+}
+
+#[derive(Default)]
+pub struct Sessions {
+    inner: Mutex<HashMap<String, SessionState>>,
+}
+
+impl Sessions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a session and return its token.
+    pub fn create(&self, s: Session) -> String {
+        let mut bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        let token = bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>();
+        self.inner.lock().unwrap().insert(
+            token.clone(),
+            SessionState { session: s, flash: None },
+        );
+        token
+    }
+
+    pub fn get(&self, token: &str) -> Option<Session> {
+        self.inner.lock().unwrap().get(token).map(|s| s.session.clone())
+    }
+
+    pub fn remove(&self, token: &str) {
+        self.inner.lock().unwrap().remove(token);
+    }
+
+    /// Queue a one-shot message for the next page rendered for this session.
+    pub fn set_flash(&self, token: &str, kind: &str, msg: String) {
+        if let Some(st) = self.inner.lock().unwrap().get_mut(token) {
+            st.flash = Some((kind.to_string(), msg));
+        }
+    }
+
+    /// Take the pending flash, if any. One-shot: cleared on read.
+    pub fn take_flash(&self, token: &str) -> Option<(String, String)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .get_mut(token)
+            .and_then(|st| st.flash.take())
+    }
+}
+
+/// Read the session cookie out of a Cookie header.
+pub fn session_cookie(headers: &axum::http::HeaderMap) -> Option<String> {
+    let raw = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let part = part.trim();
+        if let Some(rest) = part.strip_prefix("sid=") {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+pub fn set_cookie(token: &str) -> String {
+    // HttpOnly so script cannot read it; SameSite=Lax so a cross-site form post
+    // cannot ride the session; Path=/ so it applies everywhere.
+    format!("sid={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400")
+}
+
+pub fn clear_cookie() -> String {
+    "sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0".to_string()
+}

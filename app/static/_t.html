@@ -1,0 +1,24 @@
+<!doctype html><html><head><meta charset="utf-8">
+<script type="importmap">
+{"imports":{
+ "lit":"/static/vendor/lit/index.js","lit/":"/static/vendor/lit/",
+ "lit-element":"/static/vendor/lit-element/lit-element.js","lit-element/":"/static/vendor/lit-element/",
+ "lit-html":"/static/vendor/lit-html/lit-html.js","lit-html/":"/static/vendor/lit-html/",
+ "@lit/reactive-element":"/static/vendor/reactive-element/reactive-element.js",
+ "@lit/reactive-element/":"/static/vendor/reactive-element/",
+ "tslib":"/static/vendor/tslib/tslib.es6.mjs"}}
+</script></head><body>
+<md-outlined-card><div style="padding:16px">CARD</div></md-outlined-card>
+<pre id="o">pending</pre>
+<script type="module">
+const log=[];
+window.onerror=(m)=>log.push('ERR '+m);
+try{
+  await import('/static/js/md.js');
+  log.push('md.js OK');
+}catch(e){log.push('md.js FAIL: '+e.message);}
+log.push('card defined: '+(customElements.get('md-outlined-card')?'YES':'NO'));
+const c=document.querySelector('md-outlined-card');
+log.push('shadow: '+(c&&c.shadowRoot?'YES':'NO'));
+document.getElementById('o').textContent=log.join('\n');
+</script></body></html>

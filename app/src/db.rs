@@ -1,0 +1,586 @@
+//! Database access.
+//!
+//! All writes go through SQLite in WAL mode. The important property is that a
+//! seat grant is a single transaction which both increments `sections.taken`
+//! and inserts the enrollment row, under a `CHECK (taken <= capacity)`
+//! constraint. If the seat is gone, the transaction fails and nothing is
+//! written -- there is no window where the count and the rows disagree.
+//!
+//! This is the database-level analogue of the atomic CAS proved in
+//! `formal/lean-allocator/SeatAlloc.lean`: the linearization point is the
+//! `UPDATE ... WHERE taken < capacity`.
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::Serialize;
+use std::sync::{Arc, Mutex};
+
+pub type Db = Arc<Mutex<Connection>>;
+
+pub fn open(path: &str) -> rusqlite::Result<Db> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(include_str!("schema.sql"))?;
+    Ok(Arc::new(Mutex::new(conn)))
+}
+
+/// Verify the seat-count invariant against the enrollment table.
+///
+/// `sections.taken` is a denormalised count. Denormalised counts drift. This
+/// checks every section and reports any where the cached count disagrees with
+/// the actual number of rows -- run at startup, so a bug or a manual edit is
+/// caught immediately rather than after students complain.
+pub fn check_invariant(conn: &Connection) -> rusqlite::Result<Vec<(i64, i64, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, s.taken, COUNT(e.id)
+           FROM sections s LEFT JOIN enrollments e ON e.section_id = s.id
+          GROUP BY s.id HAVING s.taken != COUNT(e.id)",
+    )?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct UserRow {
+    pub id: i64,
+    pub username: String,
+    pub role: String,
+    pub display_name: String,
+}
+
+pub fn find_user(conn: &Connection, username: &str) -> rusqlite::Result<Option<(UserRow, String)>> {
+    conn.query_row(
+        "SELECT id, username, role, display_name, pw_hash FROM users WHERE username = ?1",
+        params![username],
+        |r| {
+            Ok((
+                UserRow {
+                    id: r.get(0)?,
+                    username: r.get(1)?,
+                    role: r.get(2)?,
+                    display_name: r.get(3)?,
+                },
+                r.get::<_, String>(4)?,
+            ))
+        },
+    )
+    .optional()
+}
+
+pub fn student_id_for_user(conn: &Connection, user_id: i64) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM students WHERE user_id = ?1",
+        params![user_id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+// ------------------------------------------------------------------ views
+
+#[derive(Debug, Serialize, Clone)]
+pub struct SectionView {
+    pub section_id: i64,
+    pub course_code: String,
+    pub course_title: String,
+    pub credits: i64,
+    pub teacher: String,
+    pub location: String,
+    pub day: u8,
+    pub period_lo: u8,
+    pub period_hi: u8,
+    pub week_lo: u32,
+    pub week_hi: u32,
+    pub weeks_odd: bool,
+    pub weeks_even: bool,
+    pub week_mask: u64,
+    pub capacity: i64,
+    pub taken: i64,
+    pub kind: String,
+    pub min_gpa: f64,
+}
+
+fn section_from_row(r: &Row) -> rusqlite::Result<SectionView> {
+    Ok(SectionView {
+        section_id: r.get("section_id")?,
+        course_code: r.get("course_code")?,
+        course_title: r.get("course_title")?,
+        credits: r.get("credits")?,
+        teacher: r.get("teacher")?,
+        location: r.get("location")?,
+        day: r.get("day")?,
+        period_lo: r.get("period_lo")?,
+        period_hi: r.get("period_hi")?,
+        week_lo: r.get("week_lo")?,
+        week_hi: r.get("week_hi")?,
+        weeks_odd: r.get::<_, i64>("weeks_odd")? == 1,
+        weeks_even: r.get::<_, i64>("weeks_even")? == 1,
+        week_mask: r.get::<_, i64>("week_mask")? as u64,
+        capacity: r.get("capacity")?,
+        taken: r.get("taken")?,
+        kind: r.get("kind")?,
+        min_gpa: r.get("min_gpa")?,
+    })
+}
+
+const SECTION_SELECT: &str = "
+SELECT sec.id AS section_id, c.code AS course_code, c.title AS course_title,
+       c.credits, t.name AS teacher, sec.location, sec.day, sec.period_lo,
+       sec.period_hi, sec.week_lo, sec.week_hi, sec.weeks_odd, sec.weeks_even,
+       sec.week_mask, sec.capacity, sec.taken, tp.kind, tp.min_gpa
+  FROM tag_plan tp
+  JOIN sections sec ON sec.id = tp.section_id
+  JOIN courses  c   ON c.id = sec.course_id
+  JOIN teachers t   ON t.id = sec.teacher_id
+";
+
+/// The sections a student is *offered*: the union of the plans of all their
+/// tags. A student with two tags sees both plans.
+pub fn offered_sections(conn: &Connection, student_id: i64) -> rusqlite::Result<Vec<SectionView>> {
+    let mut stmt = conn.prepare(&format!(
+        "{SECTION_SELECT}
+          WHERE tp.tag_id IN (SELECT tag_id FROM student_tags WHERE student_id = ?1)
+          GROUP BY sec.id
+          ORDER BY tp.kind DESC, c.code"
+    ))?;
+    let rows = stmt
+        .query_map(params![student_id], section_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Sections the student has already enrolled in.
+pub fn enrolled_sections(conn: &Connection, student_id: i64) -> rusqlite::Result<Vec<SectionView>> {
+    let mut stmt = conn.prepare(&format!(
+        "{SECTION_SELECT}
+          JOIN enrollments e ON e.section_id = sec.id AND e.student_id = ?1
+          WHERE tp.tag_id IN (SELECT tag_id FROM student_tags WHERE student_id = ?2)
+          GROUP BY sec.id
+          ORDER BY sec.day, sec.period_lo"
+    ))?;
+    let rows = stmt
+        .query_map(params![student_id, student_id], section_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn student_gpa(conn: &Connection, student_id: i64) -> rusqlite::Result<f64> {
+    conn.query_row(
+        "SELECT gpa FROM students WHERE id = ?1",
+        params![student_id],
+        |r| r.get(0),
+    )
+}
+
+pub fn student_tags(conn: &Connection, student_id: i64) -> rusqlite::Result<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.id, t.name FROM tags t
+           JOIN student_tags st ON st.tag_id = t.id
+          WHERE st.student_id = ?1 ORDER BY t.name",
+    )?;
+    let rows = stmt
+        .query_map(params![student_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// The effective elective quota for a student: the maximum `quota` across the
+/// elective rows of their tags. Zero means no elective requirement.
+pub fn elective_quota(conn: &Connection, student_id: i64) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(tp.quota), 0)
+           FROM tag_plan tp
+          WHERE tp.kind = 'elective'
+            AND tp.tag_id IN (SELECT tag_id FROM student_tags WHERE student_id = ?1)",
+        params![student_id],
+        |r| r.get(0),
+    )
+}
+
+pub fn elective_count(conn: &Connection, student_id: i64) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM enrollments WHERE student_id = ?1 AND kind = 'elective'",
+        params![student_id],
+        |r| r.get(0),
+    )
+}
+
+// --------------------------------------------------------------- decisions
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Granted,
+    AlreadyEnrolled,
+    SoldOut,
+    TimeConflict { with_code: String },
+    QuotaExceeded { quota: i64 },
+    GpaTooLow { required: f64, actual: f64 },
+    NotInPlan,
+}
+
+impl Outcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Outcome::Granted => "granted",
+            Outcome::AlreadyEnrolled => "already_enrolled",
+            Outcome::SoldOut => "sold_out",
+            Outcome::TimeConflict { .. } => "time_conflict",
+            Outcome::QuotaExceeded { .. } => "quota_exceeded",
+            Outcome::GpaTooLow { .. } => "gpa_too_low",
+            Outcome::NotInPlan => "not_in_plan",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Outcome::Granted => "Enrolled successfully.".into(),
+            Outcome::AlreadyEnrolled => "You are already enrolled in this section.".into(),
+            Outcome::SoldOut => "No seats remaining in this section.".into(),
+            Outcome::TimeConflict { with_code } => {
+                format!("This clashes with {} on your timetable.", with_code)
+            }
+            Outcome::QuotaExceeded { quota } => {
+                format!("You have already used all {} elective slots.", quota)
+            }
+            Outcome::GpaTooLow { required, actual } => format!(
+                "This elective requires a GPA of {:.2}; yours is {:.2}.",
+                required, actual
+            ),
+            Outcome::NotInPlan => "That section is not part of your course plan.".into(),
+        }
+    }
+}
+
+/// Attempt to enroll a student in a section.
+///
+/// Order of checks matters for the quality of the error message, and for
+/// correctness the *seat* check must be inside the same transaction as the
+/// insert. Steps:
+///
+/// 1. Is the section in the student's plan? (authorisation)
+/// 2. Already enrolled? (idempotency -- retries are harmless)
+/// 3. GPA gate for electives
+/// 4. Elective quota
+/// 5. Timetable conflict against currently-held sections
+/// 6. Seat: `UPDATE ... WHERE taken < capacity` -- the linearization point
+///
+/// `request_id` makes the whole thing idempotent: a retried request hits the
+/// UNIQUE constraint and is reported as `AlreadyEnrolled` rather than consuming
+/// a second seat.
+pub fn try_enroll(
+    conn: &mut Connection,
+    student_id: i64,
+    section_id: i64,
+    request_id: &str,
+) -> rusqlite::Result<Outcome> {
+    let tx = conn.transaction()?;
+
+    // 1. In the student's plan?
+    let plan: Option<(String, f64)> = tx
+        .query_row(
+            "SELECT tp.kind, tp.min_gpa
+               FROM tag_plan tp
+              WHERE tp.section_id = ?1
+                AND tp.tag_id IN (SELECT tag_id FROM student_tags WHERE student_id = ?2)
+              ORDER BY tp.kind DESC LIMIT 1",
+            params![section_id, student_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((kind, min_gpa)) = plan else {
+        log_decision(&tx, student_id, section_id, &Outcome::NotInPlan)?;
+        // Commit: the audit row must survive. Returning without committing
+        // would roll it back along with the (empty) transaction.
+        tx.commit()?;
+        return Ok(Outcome::NotInPlan);
+    };
+
+    // 2. Already enrolled? Covers both a genuine second click and a retried
+    //    request with the same request_id.
+    let already: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM enrollments WHERE student_id = ?1 AND section_id = ?2",
+            params![student_id, section_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if already.is_some() {
+        log_decision(&tx, student_id, section_id, &Outcome::AlreadyEnrolled)?;
+        tx.commit()?;
+        return Ok(Outcome::AlreadyEnrolled);
+    }
+
+    // 3. GPA gate (electives only).
+    if kind == "elective" && min_gpa > 0.0 {
+        let gpa: f64 = tx.query_row(
+            "SELECT gpa FROM students WHERE id = ?1",
+            params![student_id],
+            |r| r.get(0),
+        )?;
+        if gpa < min_gpa {
+            let o = Outcome::GpaTooLow { required: min_gpa, actual: gpa };
+            log_decision(&tx, student_id, section_id, &o)?;
+            tx.commit()?;
+            return Ok(o);
+        }
+    }
+
+    // 4. Elective quota.
+    if kind == "elective" {
+        let quota: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(tp.quota), 0) FROM tag_plan tp
+              WHERE tp.kind = 'elective'
+                AND tp.tag_id IN (SELECT tag_id FROM student_tags WHERE student_id = ?1)",
+            params![student_id],
+            |r| r.get(0),
+        )?;
+        let used: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM enrollments WHERE student_id = ?1 AND kind = 'elective'",
+            params![student_id],
+            |r| r.get(0),
+        )?;
+        if quota > 0 && used >= quota {
+            let o = Outcome::QuotaExceeded { quota };
+            log_decision(&tx, student_id, section_id, &o)?;
+            tx.commit()?;
+            return Ok(o);
+        }
+    }
+
+    // 5. Timetable conflict against everything already held.
+    let candidate = load_slot(&tx, section_id)?;
+    let held = held_slots(&tx, student_id)?;
+    if let Some(idx) = crate::temporal::conflicts_with_any(&candidate.0, &held.iter().map(|h| h.0).collect::<Vec<_>>()) {
+        let o = Outcome::TimeConflict { with_code: held[idx].1.clone() };
+        log_decision(&tx, student_id, section_id, &o)?;
+        tx.commit()?;
+        return Ok(o);
+    }
+
+    // 6. The seat. This UPDATE is the linearization point: of two concurrent
+    //    attempts for the last seat, exactly one affects a row.
+    let updated = tx.execute(
+        "UPDATE sections SET taken = taken + 1
+          WHERE id = ?1 AND taken < capacity",
+        params![section_id],
+    )?;
+    if updated == 0 {
+        log_decision(&tx, student_id, section_id, &Outcome::SoldOut)?;
+        tx.commit()?;
+        return Ok(Outcome::SoldOut);
+    }
+
+    // Insert. If the request_id collides (a retry that raced past step 2), the
+    // UNIQUE constraint fires and the whole transaction rolls back, including
+    // the seat increment -- so a retry can never consume two seats.
+    let ins = tx.execute(
+        "INSERT INTO enrollments (student_id, section_id, kind, request_id)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![student_id, section_id, kind, request_id],
+    );
+    match ins {
+        Ok(_) => {
+            log_decision(&tx, student_id, section_id, &Outcome::Granted)?;
+            tx.commit()?;
+            Ok(Outcome::Granted)
+        }
+        Err(e) if is_unique_violation(&e) => {
+            // Lost the race with an identical request; treat as idempotent.
+            tx.rollback()?;
+            Ok(Outcome::AlreadyEnrolled)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn is_unique_violation(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, _)
+        if f.code == rusqlite::ErrorCode::ConstraintViolation)
+}
+
+fn load_slot(conn: &Connection, section_id: i64) -> rusqlite::Result<(crate::temporal::Slot, String)> {
+    conn.query_row(
+        "SELECT sec.day, sec.period_lo, sec.period_hi, sec.week_mask, c.code
+           FROM sections sec JOIN courses c ON c.id = sec.course_id
+          WHERE sec.id = ?1",
+        params![section_id],
+        |r| {
+            Ok((
+                crate::temporal::Slot {
+                    day: r.get(0)?,
+                    period_lo: r.get(1)?,
+                    period_hi: r.get(2)?,
+                    week_mask: r.get::<_, i64>(3)? as u64,
+                },
+                r.get(4)?,
+            ))
+        },
+    )
+}
+
+fn held_slots(conn: &Connection, student_id: i64) -> rusqlite::Result<Vec<(crate::temporal::Slot, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT sec.day, sec.period_lo, sec.period_hi, sec.week_mask, c.code
+           FROM enrollments e
+           JOIN sections sec ON sec.id = e.section_id
+           JOIN courses c ON c.id = sec.course_id
+          WHERE e.student_id = ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![student_id], |r| {
+            Ok((
+                crate::temporal::Slot {
+                    day: r.get(0)?,
+                    period_lo: r.get(1)?,
+                    period_hi: r.get(2)?,
+                    week_mask: r.get::<_, i64>(3)? as u64,
+                },
+                r.get(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn log_decision(conn: &Connection, student_id: i64, section_id: i64, o: &Outcome) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO decisions (student_id, section_id, outcome, reason) VALUES (?1, ?2, ?3, ?4)",
+        params![student_id, section_id, o.as_str(), o.message()],
+    )?;
+    Ok(())
+}
+
+/// Drop an enrollment and return the seat.
+pub fn drop_enrollment(conn: &mut Connection, student_id: i64, section_id: i64) -> rusqlite::Result<bool> {
+    let tx = conn.transaction()?;
+    let n = tx.execute(
+        "DELETE FROM enrollments WHERE student_id = ?1 AND section_id = ?2",
+        params![student_id, section_id],
+    )?;
+    if n > 0 {
+        tx.execute(
+            "UPDATE sections SET taken = taken - 1 WHERE id = ?1 AND taken > 0",
+            params![section_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(n > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("schema.sql")).unwrap();
+        c
+    }
+
+    fn seed(c: &Connection, cap: i64, day: i64, plo: i64, phi: i64, mask: i64) -> i64 {
+        // Unique code per section so a test can seed several.
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM courses", [], |r| r.get(0)).unwrap();
+        c.execute(
+            "INSERT INTO courses (code,title,credits) VALUES (?1,'Test',3)",
+            params![format!("T{n}")],
+        ).unwrap();
+        let cid = c.last_insert_rowid();
+        c.execute("INSERT INTO teachers (name) VALUES (?1)", params![format!("Teacher{n}")]).unwrap();
+        let tid = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO sections (course_id,teacher_id,capacity,location,day,period_lo,period_hi,week_lo,week_hi,week_mask)
+             VALUES (?1,?2,?3,'R',?4,?5,?6,1,64,?7)",
+            params![cid, tid, cap, day, plo, phi, mask],
+        ).unwrap();
+        c.last_insert_rowid()
+    }
+
+    fn seed_student(c: &Connection, tag: &str, kind: &str) -> (i64, i64) {
+        c.execute("INSERT INTO users (username,pw_hash,role,display_name) VALUES (?1,'x','student','S')",
+                  params![format!("u{tag}")]).unwrap();
+        let uid = c.last_insert_rowid();
+        c.execute("INSERT INTO students (user_id,student_no,gpa) VALUES (?1,'S1',4.0)", params![uid]).unwrap();
+        let sid = c.last_insert_rowid();
+        c.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", params![tag]).unwrap();
+        let tid: i64 = c.query_row("SELECT id FROM tags WHERE name=?1", params![tag], |r| r.get(0)).unwrap();
+        c.execute("INSERT INTO student_tags VALUES (?1,?2)", params![sid, tid]).unwrap();
+        (sid, tid)
+    }
+
+    fn plan(c: &Connection, tag_id: i64, sec: i64, kind: &str) {
+        c.execute("INSERT INTO tag_plan (tag_id,section_id,kind) VALUES (?1,?2,?3)",
+                  params![tag_id, sec, kind]).unwrap();
+    }
+
+    #[test]
+    fn cannot_oversell() {
+        let mut c = mem();
+        let sec = seed(&c, 1, 0, 1, 2, 0xFF);
+        let (s1, t) = seed_student(&c, "A", "required");
+        plan(&c, t, sec, "required");
+        // second student, different tag so no quota interference
+        c.execute("INSERT INTO users (username,pw_hash,role,display_name) VALUES ('u2','x','student','S2')", []).unwrap();
+        let u2 = c.last_insert_rowid();
+        c.execute("INSERT INTO students (user_id,student_no,gpa) VALUES (?1,'S2',4.0)", params![u2]).unwrap();
+        let s2 = c.last_insert_rowid();
+        c.execute("INSERT INTO student_tags VALUES (?1,?2)", params![s2, t]).unwrap();
+
+        assert_eq!(try_enroll(&mut c, s1, sec, "r1").unwrap(), Outcome::Granted);
+        assert_eq!(try_enroll(&mut c, s2, sec, "r2").unwrap(), Outcome::SoldOut);
+        let taken: i64 = c.query_row("SELECT taken FROM sections WHERE id=?1", params![sec], |r| r.get(0)).unwrap();
+        assert_eq!(taken, 1);
+        assert!(check_invariant(&c).unwrap().is_empty());
+    }
+
+    #[test]
+    fn retry_is_idempotent() {
+        let mut c = mem();
+        let sec = seed(&c, 5, 0, 1, 2, 0xFF);
+        let (s, t) = seed_student(&c, "A", "required");
+        plan(&c, t, sec, "required");
+        assert_eq!(try_enroll(&mut c, s, sec, "same").unwrap(), Outcome::Granted);
+        assert_eq!(try_enroll(&mut c, s, sec, "same").unwrap(), Outcome::AlreadyEnrolled);
+        assert_eq!(try_enroll(&mut c, s, sec, "other").unwrap(), Outcome::AlreadyEnrolled);
+        let taken: i64 = c.query_row("SELECT taken FROM sections WHERE id=?1", params![sec], |r| r.get(0)).unwrap();
+        assert_eq!(taken, 1, "a retry must not consume a second seat");
+        assert!(check_invariant(&c).unwrap().is_empty());
+    }
+
+    #[test]
+    fn time_conflict_is_rejected() {
+        let mut c = mem();
+        let a = seed(&c, 5, 1, 1, 2, 0xFF);
+        let b = seed(&c, 5, 1, 2, 3, 0xFF); // overlaps on day 1
+        let (s, t) = seed_student(&c, "A", "required");
+        plan(&c, t, a, "required");
+        plan(&c, t, b, "required");
+        assert_eq!(try_enroll(&mut c, s, a, "r1").unwrap(), Outcome::Granted);
+        match try_enroll(&mut c, s, b, "r2").unwrap() {
+            Outcome::TimeConflict { .. } => {}
+            o => panic!("expected conflict, got {o:?}"),
+        }
+        assert!(check_invariant(&c).unwrap().is_empty());
+    }
+
+    #[test]
+    fn not_in_plan_is_rejected() {
+        let mut c = mem();
+        let a = seed(&c, 5, 1, 1, 2, 0xFF);
+        let (s, _t) = seed_student(&c, "A", "required");
+        // no plan row for `a`
+        assert_eq!(try_enroll(&mut c, s, a, "r1").unwrap(), Outcome::NotInPlan);
+    }
+
+    #[test]
+    fn drop_returns_the_seat() {
+        let mut c = mem();
+        let sec = seed(&c, 1, 0, 1, 2, 0xFF);
+        let (s, t) = seed_student(&c, "A", "required");
+        plan(&c, t, sec, "required");
+        assert_eq!(try_enroll(&mut c, s, sec, "r1").unwrap(), Outcome::Granted);
+        assert!(drop_enrollment(&mut c, s, sec).unwrap());
+        let taken: i64 = c.query_row("SELECT taken FROM sections WHERE id=?1", params![sec], |r| r.get(0)).unwrap();
+        assert_eq!(taken, 0);
+        assert!(check_invariant(&c).unwrap().is_empty());
+    }
+}

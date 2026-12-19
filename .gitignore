@@ -1,0 +1,21 @@
+# Build artifacts
+target/
+app/target/
+impl/target/
+
+# Formal verification build caches
+*.agdai
+*.vo
+*.glob
+.*.aux
+.build/
+
+# Upstream clone (has its own git repo)
+material-web/
+
+# Local SQLite databases / temp files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
