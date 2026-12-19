@@ -10,7 +10,7 @@
 //! server, and rendering it there means the page works with JS disabled, loads
 //! in one round trip, and needs no client cache invalidation.
 
-use crate::db::SectionView;
+use crate::db::{DecisionRow, SectionView};
 use crate::session::Session;
 use crate::temporal::{describe_day, describe_weeks};
 use maud::{html, Markup, DOCTYPE};
@@ -251,20 +251,22 @@ pub fn student_page(
 pub fn timetable(sections: &[SectionView]) -> Markup {
     // periods 1..8 is the usual teaching day; widen if data needs it.
     let max_period = sections.iter().map(|s| s.period_hi).max().unwrap_or(6).max(6);
+    // Mon..Fri by default; widen to include Sat/Sun if any enrolled section meets then.
+    let num_days = if sections.iter().any(|s| s.day >= 5) { 7u8 } else { 5u8 };
     html! {
         div .timetable-scroll {
             table .timetable {
                 thead {
                     tr {
                         th { "Period" }
-                        @for d in 0..5u8 { th { (describe_day(d)) } }
+                        @for d in 0..num_days { th { (describe_day(d)) } }
                     }
                 }
                 tbody {
                     @for p in 1..=max_period {
                         tr {
                             th scope="row" { (p) }
-                            @for d in 0..5u8 {
+                            @for d in 0..num_days {
                                 td {
                                     @for s in sections.iter().filter(|s| s.day == d && s.period_lo <= p && p <= s.period_hi) {
                                         div .cell {
@@ -288,13 +290,30 @@ pub fn admin_page(
     flash: Option<(String, String)>,
     tags: &[(i64, String, i64)],
     students: &[(i64, String, String, f64, String)],
-    sections: &[(i64, String, String, String, i64, i64)],
+    sections: &[(i64, String, String, String, String, i64, i64)],
+    decisions: &[DecisionRow],
+    invariant_bad: &[(i64, i64, i64)],
 ) -> Markup {
     html! {
         div .page-head {
             div {
                 h1 .headline { "Administration" }
                 p .sub { "Manage cohorts, their course plans, and the catalogue." }
+            }
+            @if invariant_bad.is_empty() {
+                span .badge .badge-ok { "Seat invariant OK" }
+            } @else {
+                span .badge .badge-full { "Invariant drift (" (invariant_bad.len()) ")" }
+            }
+        }
+
+        @if !invariant_bad.is_empty() {
+            div .banner .banner-warn role="alert" {
+                "Seat-count invariant violated for section IDs: "
+                @for (i, (id, taken, actual)) in invariant_bad.iter().enumerate() {
+                    @if i > 0 { ", " }
+                    "#" (id) " (taken=" (taken) ", rows=" (actual) ")"
+                }
             }
         }
 
@@ -331,12 +350,12 @@ pub fn admin_page(
 
         section .group {
             h2 .section-title { "Students" }
-            p .muted { "Assign each student to a cohort. A student may belong to several." }
+            p .muted { "Assign or remove each student from a cohort. A student may belong to several." }
             div .table-wrap {
                 table .data {
                     thead { tr {
                         th { "Student no." } th { "Name" } th { "GPA" }
-                        th { "Cohorts" } th { "Add to cohort" }
+                        th { "Cohorts" } th { "Cohort membership" }
                     } }
                     tbody {
                         @for (sid, sno, name, gpa, taglist) in students {
@@ -360,6 +379,9 @@ pub fn admin_page(
                                             }
                                         }
                                         md-text-button type="submit" { "Add" }
+                                        // Native button so `formaction` works without JS (`md-text-button`
+                                        // does not forward the `formaction` attribute).
+                                        button .linkbtn type="submit" formaction=(format!("/admin/student/{sid}/tag/remove")) { "Remove" }
                                     }
                                 }
                             }
@@ -378,12 +400,48 @@ pub fn admin_page(
                         th { "Time" } th { "Seats" }
                     } }
                     tbody {
-                        @for (_id, code, title, teacher, taken, cap) in sections {
+                        @for (_id, code, title, teacher, when, taken, cap) in sections {
                             tr {
                                 td { code { (code) } }
                                 td { (title) }
                                 td { (teacher) }
+                                td { (when) }
                                 td { (taken) " / " (cap) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        section .group {
+            h2 .section-title { "Recent decisions" }
+            p .muted { "Audit log of the most recent enrollment and drop decisions." }
+            @if decisions.is_empty() {
+                p .muted { "No decisions recorded yet." }
+            } @else {
+                div .table-wrap {
+                    table .data {
+                        thead { tr {
+                            th { "Time" } th { "Student" } th { "Course" }
+                            th { "Outcome" } th { "Detail" }
+                        } }
+                        tbody {
+                            @for d in decisions {
+                                tr {
+                                    td { (d.at) }
+                                    td { code { (d.student_no) } }
+                                    td { code { (d.course_code) } }
+                                    td {
+                                        @let cls = match d.outcome.as_str() {
+                                            "granted" => "badge badge-ok",
+                                            "dropped" => "badge",
+                                            _ => "badge badge-full",
+                                        };
+                                        span class=(cls) { (d.outcome) }
+                                    }
+                                    td { (d.reason) }
+                                }
                             }
                         }
                     }
@@ -417,7 +475,7 @@ pub fn tag_plan_page(flash: Option<(String, String)>, tag_id: i64, tag_name: &st
                     table .data {
                         thead { tr {
                             th { "Code" } th { "Title" } th { "Teacher" }
-                            th { "Time" } th { "Kind" } th { "Quota" } th {}
+                            th { "Time" } th { "Kind" } th { "Quota" } th { "Min GPA" } th {}
                         } }
                         tbody {
                             @for s in plan {
@@ -436,7 +494,8 @@ pub fn tag_plan_page(flash: Option<(String, String)>, tag_id: i64, tag_name: &st
                                             span .badge .badge-elec { "Elective" }
                                         }
                                     }
-                                    td { (if s.kind == "elective" { s.min_gpa.to_string() } else { "—".into() }) }
+                                    td { (if s.kind == "elective" { s.quota.to_string() } else { "—".into() }) }
+                                    td { (if s.kind == "elective" && s.min_gpa > 0.0 { format!("{:.2}", s.min_gpa) } else { "—".into() }) }
                                     td {
                                         form method="post" action=(format!("/admin/tag/{tag_id}/plan/remove")) .inline {
                                             input type="hidden" name="section_id" value=(s.section_id);
@@ -474,6 +533,23 @@ pub fn tag_plan_page(flash: Option<(String, String)>, tag_id: i64, tag_name: &st
                 md-outlined-text-field name="min_gpa" label="Minimum GPA (0 for none)"
                     type="number" step="0.01" value="0" {}
                 md-filled-button type="submit" { "Add to plan" }
+            }
+        }
+
+        section .group {
+            h2 .section-title { "Batch import" }
+            p .muted {
+                "Paste one section per line (pipe-separated). All lines are validated first and "
+                "imported in a single transaction, so any error leaves the database unchanged."
+            }
+            p .muted {
+                code { "code | title | credits | teacher | capacity | location | day | periods | weeks | kind | quota | min_gpa" }
+            }
+            form method="post" action=(format!("/admin/tag/{tag_id}/plan/batch")) .batch-form {
+                textarea .batch-input name="lines" rows="6" placeholder="# code | title | credits | teacher | capacity | location | day | periods | weeks | kind | quota | min_gpa
+CS201 | Algorithms | 4 | Dr. Ada | 60 | Hall A | Mon | 1-2 | 1-16 odd | required | 0 | 0
+CS202 | Databases | 3 | Prof. Hopper | 40 | Lab 1 | Wed | 3-4 | 1-16 even | elective | 1 | 3.0" {}
+                md-filled-button type="submit" { "Import batch" }
             }
         }
     }

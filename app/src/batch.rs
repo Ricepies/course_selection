@@ -133,6 +133,7 @@ fn parse_line(line: &str) -> Result<BatchRow, String> {
         return Err("min_gpa must be between 0 and 5".into());
     }
 
+    let is_required = kind == "required";
     Ok(BatchRow {
         code,
         title,
@@ -148,8 +149,8 @@ fn parse_line(line: &str) -> Result<BatchRow, String> {
         weeks_odd: odd,
         weeks_even: even,
         kind,
-        quota: if kind == "required" { 0 } else { quota },
-        min_gpa: if kind == "required" { 0.0 } else { min_gpa },
+        quota: if is_required { 0 } else { quota },
+        min_gpa: if is_required { 0.0 } else { min_gpa },
     })
 }
 

@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod batch;
 pub mod db;
 pub mod routes;
 pub mod seed;

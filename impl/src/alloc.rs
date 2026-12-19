@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Cache line for x86-64 is 64B; ARM server parts and Apple Silicon prefer 128.
 /// Aligning to the larger value is correct everywhere and costs only padding.
+#[allow(dead_code)]
 const CACHE_LINE: usize = 128;
 
 #[repr(align(128))]
@@ -34,6 +35,7 @@ pub struct Section {
     stripes: Box<[Stripe]>,
     /// Total seats, retained so the invariant `sum(stripes) <= cap` is
     /// checkable and so we can size the mask.
+    #[allow(dead_code)]
     cap: u32,
     /// Mask of non-empty stripes, one bit per stripe. Lets the victim scan skip
     /// drained stripes with a single load + `trailing_zeros` instead of a full
@@ -148,6 +150,7 @@ impl Section {
             .sum()
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn capacity(&self) -> u32 {
         self.cap
@@ -315,5 +318,14 @@ mod tests {
         // single-pass check alone.
         let bad = Slot { day: 1, period_lo: 2, period_hi: 3, week_mask: week_mask(3, 5, true, false) };
         assert!(!incremental(bad, &slots));
+    }
+
+    #[test]
+    fn stripe_alignment_and_capacity() {
+        assert_eq!(std::mem::align_of::<Stripe>(), CACHE_LINE);
+        assert_eq!(std::mem::size_of::<Stripe>(), CACHE_LINE);
+        let s = Section::new(42, 4);
+        assert_eq!(s.capacity(), 42);
+        assert_eq!(s.remaining(), 42);
     }
 }

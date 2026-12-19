@@ -76,8 +76,10 @@ pub fn router(state: Shared) -> Router {
         .route("/admin/tag", post(create_tag))
         .route("/admin/tag/{id}", get(tag_plan))
         .route("/admin/tag/{id}/plan/add", post(plan_add))
+        .route("/admin/tag/{id}/plan/batch", post(plan_batch))
         .route("/admin/tag/{id}/plan/remove", post(plan_remove))
         .route("/admin/student/{id}/tag", post(student_add_tag))
+        .route("/admin/student/{id}/tag/remove", post(student_remove_tag))
         .with_state(state)
 }
 
@@ -240,10 +242,19 @@ async fn admin_home(headers: HeaderMap, State(st): State<Shared>) -> Response {
     let tags = load_tags(&conn);
     let students = load_students(&conn);
     let sections = load_sections(&conn);
+    let decisions = db::recent_decisions(&conn, 50).unwrap_or_default();
+    let invariant_bad = db::check_invariant(&conn).unwrap_or_default();
     page(
         "Admin",
         Some(&sess),
-        views::admin_page(flash_take(&st, &headers), &tags, &students, &sections),
+        views::admin_page(
+            flash_take(&st, &headers),
+            &tags,
+            &students,
+            &sections,
+            &decisions,
+            &invariant_bad,
+        ),
     )
     .into_response()
 }
@@ -280,18 +291,37 @@ fn load_students(conn: &Connection) -> Vec<(i64, String, String, f64, String)> {
         .unwrap_or_default()
 }
 
-fn load_sections(conn: &Connection) -> Vec<(i64, String, String, String, i64, i64)> {
+fn load_sections(conn: &Connection) -> Vec<(i64, String, String, String, String, i64, i64)> {
     let mut stmt = conn
         .prepare(
-            "SELECT s.id, c.code, c.title, t.name, s.taken, s.capacity
+            "SELECT s.id, c.code, c.title, t.name,
+                    s.day, s.period_lo, s.period_hi,
+                    s.week_lo, s.week_hi, s.weeks_odd, s.weeks_even,
+                    s.taken, s.capacity
                FROM sections s JOIN courses c ON c.id = s.course_id
                JOIN teachers t ON t.id = s.teacher_id ORDER BY c.code",
         )
         .unwrap();
-    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap_or_default()
+    stmt.query_map([], |r| {
+        let day: u8 = r.get(4)?;
+        let plo: u8 = r.get(5)?;
+        let phi: u8 = r.get(6)?;
+        let wlo: u32 = r.get(7)?;
+        let whi: u32 = r.get(8)?;
+        let odd = r.get::<_, i64>(9)? == 1;
+        let even = r.get::<_, i64>(10)? == 1;
+        let when = format!(
+            "{} {}-{} · {}",
+            crate::temporal::describe_day(day),
+            plo,
+            phi,
+            crate::temporal::describe_weeks(wlo, whi, odd, even)
+        );
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, when, r.get(11)?, r.get(12)?))
+    })
+    .unwrap()
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap_or_default()
 }
 
 #[derive(Deserialize)]
@@ -327,7 +357,7 @@ async fn tag_plan(headers: HeaderMap, State(st): State<Shared>, Path(id): Path<i
     let plan = plan_for_tag(&conn, id);
     let courses = load_sections(&conn)
         .into_iter()
-        .map(|(id, code, title, _t, _a, _c)| (id, code, title))
+        .map(|(id, code, title, _t, _w, _a, _c)| (id, code, title))
         .collect::<Vec<_>>();
     page(
         "Plan",
@@ -343,7 +373,7 @@ fn plan_for_tag(conn: &Connection, tag_id: i64) -> Vec<SectionView> {
             "SELECT sec.id AS section_id, c.code AS course_code, c.title AS course_title,
                     c.credits, t.name AS teacher, sec.location, sec.day, sec.period_lo,
                     sec.period_hi, sec.week_lo, sec.week_hi, sec.weeks_odd, sec.weeks_even,
-                    sec.week_mask, sec.capacity, sec.taken, tp.kind, tp.min_gpa
+                    sec.week_mask, sec.capacity, sec.taken, tp.kind, tp.quota, tp.min_gpa
                FROM tag_plan tp
                JOIN sections sec ON sec.id = tp.section_id
                JOIN courses c ON c.id = sec.course_id
@@ -370,6 +400,7 @@ fn plan_for_tag(conn: &Connection, tag_id: i64) -> Vec<SectionView> {
             capacity: r.get("capacity")?,
             taken: r.get("taken")?,
             kind: r.get("kind")?,
+            quota: r.get("quota")?,
             min_gpa: r.get("min_gpa")?,
         })
     })
@@ -408,6 +439,43 @@ async fn plan_add(
     ) {
         Ok(_) => flash(&st, &headers, "ok", "Added to the cohort plan."),
         Err(e) => flash(&st, &headers, "warn", format!("Could not add: {e}")),
+    }
+    drop(conn);
+    redirect(&format!("/admin/tag/{id}"))
+}
+
+#[derive(Deserialize)]
+struct BatchForm {
+    lines: String,
+}
+
+async fn plan_batch(
+    headers: HeaderMap,
+    State(st): State<Shared>,
+    Path(id): Path<i64>,
+    Form(f): Form<BatchForm>,
+) -> Response {
+    if require_admin(&headers, &st).is_none() {
+        return redirect("/login");
+    }
+    let (rows, errors) = crate::batch::parse_batch(&f.lines);
+    if !errors.is_empty() {
+        flash(
+            &st,
+            &headers,
+            "warn",
+            format!("Batch rejected (no changes made): {}", errors.join("; ")),
+        );
+        return redirect(&format!("/admin/tag/{id}"));
+    }
+    if rows.is_empty() {
+        flash(&st, &headers, "warn", "No course lines found in the batch input.");
+        return redirect(&format!("/admin/tag/{id}"));
+    }
+    let mut conn = st.db.lock().unwrap();
+    match db::apply_batch(&mut conn, id, &rows) {
+        Ok(n) => flash(&st, &headers, "ok", format!("Imported {n} section(s) into the cohort plan.")),
+        Err(e) => flash(&st, &headers, "warn", format!("Batch failed and was rolled back: {e}")),
     }
     drop(conn);
     redirect(&format!("/admin/tag/{id}"))
@@ -452,6 +520,25 @@ async fn student_add_tag(
         rusqlite::params![sid, f.tag_id],
     );
     flash(&st, &headers, "ok", "Student added to the cohort.");
+    drop(conn);
+    redirect("/admin")
+}
+
+async fn student_remove_tag(
+    headers: HeaderMap,
+    State(st): State<Shared>,
+    Path(sid): Path<i64>,
+    Form(f): Form<TagAssign>,
+) -> Response {
+    if require_admin(&headers, &st).is_none() {
+        return redirect("/login");
+    }
+    let conn = st.db.lock().unwrap();
+    let _ = conn.execute(
+        "DELETE FROM student_tags WHERE student_id=?1 AND tag_id=?2",
+        rusqlite::params![sid, f.tag_id],
+    );
+    flash(&st, &headers, "ok", "Student removed from the cohort.");
     drop(conn);
     redirect("/admin")
 }
