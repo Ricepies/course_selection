@@ -37,6 +37,8 @@ struct Config {
     mode: String,
     hot: bool,
     login_concurrency: usize,
+    concurrency: usize,
+    keepalive: bool,
     server_pid: Option<u32>,
 }
 
@@ -54,6 +56,8 @@ fn parse_args() -> Config {
         mode: "post-only".into(),
         hot: false,
         login_concurrency: 64,
+        concurrency: 128,
+        keepalive: false,
         server_pid: None,
     };
     let mut i = 2;
@@ -68,6 +72,8 @@ fn parse_args() -> Config {
             "--mode" => { i += 1; cfg.mode = args[i].clone(); }
             "--hot" => { cfg.hot = true; }
             "--login-concurrency" => { i += 1; cfg.login_concurrency = args[i].parse().unwrap(); }
+            "--concurrency" => { i += 1; cfg.concurrency = args[i].parse().unwrap(); }
+            "--keepalive" => { cfg.keepalive = true; }
             "--server-pid" => { i += 1; cfg.server_pid = Some(args[i].parse().unwrap()); }
             other => {
                 eprintln!("unknown flag: {other}");
@@ -279,6 +285,274 @@ fn read_proc_rss_and_cpu(pid: u32) -> Option<(u64, u64, f64)> {
     Some((vm_rss, vm_hwm, cpu_sec))
 }
 
+#[derive(Clone, Copy, Default)]
+struct ProcIo {
+    rchar: u64,
+    wchar: u64,
+    syscr: u64,
+    syscw: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+}
+
+fn read_proc_io(pid: u32) -> Option<ProcIo> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
+    let mut io = ProcIo::default();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let key = it.next()?;
+        let val: u64 = it.next()?.parse().ok()?;
+        match key {
+            "rchar:" => io.rchar = val,
+            "wchar:" => io.wchar = val,
+            "syscr:" => io.syscr = val,
+            "syscw:" => io.syscw = val,
+            "read_bytes:" => io.read_bytes = val,
+            "write_bytes:" => io.write_bytes = val,
+            _ => {}
+        }
+    }
+    Some(io)
+}
+
+/// Send one HTTP/1.1 POST /enroll over an existing keep-alive TCP stream.
+async fn http_post_keepalive(
+    stream: &mut TcpStream,
+    addr: &str,
+    cookie: &str,
+    body: &str,
+) -> std::io::Result<u16> {
+    let req = format!(
+        "POST /enroll HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await?;
+
+    let mut buf = [0u8; 4096];
+    let mut filled = 0usize;
+    loop {
+        let n = stream.read(&mut buf[filled..]).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+        }
+        filled += n;
+        if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = std::str::from_utf8(&buf[..pos]).unwrap_or("");
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            // Drain Content-Length bytes if present (Axum 303 usually has 0).
+            let mut cl = 0usize;
+            for line in head.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        cl = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let body_have = filled - (pos + 4);
+            let mut remaining = cl.saturating_sub(body_have);
+            while remaining > 0 {
+                let mut tmp = [0u8; 1024];
+                let to_read = remaining.min(tmp.len());
+                let rn = stream.read(&mut tmp[..to_read]).await?;
+                if rn == 0 {
+                    break;
+                }
+                remaining -= rn;
+            }
+            return Ok(status);
+        }
+        if filled == buf.len() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "header too large"));
+        }
+    }
+}
+
+async fn run_max(cfg: &Config) {
+    let h = http_req(&cfg.addr, "GET", "/healthz", None, None)
+        .await
+        .expect("server /healthz unreachable");
+    assert_eq!(h.status, 200);
+
+    // 1. Pre-login all N students.
+    println!("=== Phase 1: Logging in {} students (concurrency={}) ===", cfg.students, cfg.login_concurrency);
+    let login_t0 = Instant::now();
+    let sem = Arc::new(Semaphore::new(cfg.login_concurrency));
+    let cookies = Arc::new(Mutex::new(Vec::<String>::with_capacity(cfg.students)));
+    let mut login_handles = Vec::with_capacity(cfg.students);
+    for i in 0..cfg.students {
+        let addr = cfg.addr.clone();
+        let sem = sem.clone();
+        let cookies = cookies.clone();
+        login_handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire().await.unwrap();
+            let body = format!("username=s{i:05}&password={DEMO_PW}");
+            if let Ok(r) = http_req(&addr, "POST", "/login", None, Some(&body)).await {
+                if r.status == 303 {
+                    if let Some(c) = r.set_cookie {
+                        cookies.lock().await.push(c);
+                    }
+                }
+            }
+        }));
+    }
+    for h in login_handles {
+        h.await.unwrap();
+    }
+    let cookies = Arc::try_unwrap(cookies).unwrap().into_inner();
+    assert_eq!(cookies.len(), cfg.students, "not all students logged in");
+    println!(
+        "login done: {} students in {:.2}s ({:.1} logins/s)",
+        cookies.len(),
+        login_t0.elapsed().as_secs_f64(),
+        cookies.len() as f64 / login_t0.elapsed().as_secs_f64()
+    );
+
+    // 2. Partition work across `concurrency` workers (each keeps a TCP socket open if --keepalive).
+    let mut rng = rand::thread_rng();
+    let section_count = if cfg.hot { 10.min(cfg.sections) } else { cfg.sections };
+    let jobs: Vec<(String, i64)> = cookies
+        .into_iter()
+        .map(|c| (c, rng.gen_range(1..=(section_count as i64))))
+        .collect();
+    let workers = cfg.concurrency.max(1).min(jobs.len());
+    let chunk_size = (jobs.len() + workers - 1) / workers;
+
+    let before_proc = cfg.server_pid.and_then(read_proc_rss_and_cpu);
+    let before_io = cfg.server_pid.and_then(read_proc_io);
+
+    println!(
+        "=== Phase 2: MAX THROUGHPUT ({} students, workers={}, keepalive={}, hot={}) ===",
+        jobs.len(),
+        workers,
+        cfg.keepalive,
+        cfg.hot
+    );
+
+    let t0 = Instant::now();
+    let mut handles = Vec::with_capacity(workers);
+    let mut jobs_iter = jobs.into_iter();
+    for _ in 0..workers {
+        let slice: Vec<(String, i64)> = jobs_iter.by_ref().take(chunk_size).collect();
+        if slice.is_empty() {
+            continue;
+        }
+        let addr = cfg.addr.clone();
+        let keepalive = cfg.keepalive;
+        handles.push(tokio::spawn(async move {
+            let mut lats = Vec::with_capacity(slice.len());
+            let mut ok = 0usize;
+            let mut err = 0usize;
+            let mut conn: Option<TcpStream> = None;
+            for (cookie, sec_id) in slice {
+                let body = format!("section_id={sec_id}");
+                let rt0 = Instant::now();
+                let res = if keepalive {
+                    if conn.is_none() {
+                        conn = TcpStream::connect(&addr).await.ok();
+                    }
+                    if let Some(stream) = conn.as_mut() {
+                        match http_post_keepalive(stream, &addr, &cookie, &body).await {
+                            Ok(st) => Ok(st),
+                            Err(e) => {
+                                conn = None;
+                                Err(e)
+                            }
+                        }
+                    } else {
+                        Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connect failed"))
+                    }
+                } else {
+                    http_req(&addr, "POST", "/enroll", Some(&cookie), Some(&body))
+                        .await
+                        .map(|r| r.status)
+                };
+                match res {
+                    Ok(303) => {
+                        ok += 1;
+                        lats.push(rt0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    _ => err += 1,
+                }
+            }
+            (ok, err, lats)
+        }));
+    }
+
+    let mut total_ok = 0usize;
+    let mut total_err = 0usize;
+    let mut all_lats = Vec::with_capacity(cfg.students);
+    for h in handles {
+        let (ok, err, mut lats) = h.await.unwrap();
+        total_ok += ok;
+        total_err += err;
+        all_lats.append(&mut lats);
+    }
+    let dur = t0.elapsed().as_secs_f64();
+
+    let after_proc = cfg.server_pid.and_then(read_proc_rss_and_cpu);
+    let after_io = cfg.server_pid.and_then(read_proc_io);
+
+    println!(
+        "MAX wave done: ok={total_ok}/{} err={total_err} elapsed={dur:.3}s MAX_THROUGHPUT={:.1} req/s",
+        cfg.students,
+        total_ok as f64 / dur
+    );
+    print_latency("enroll_latency", &mut all_lats);
+
+    if let (Some((_, _, c0)), Some((r1, h1, c1))) = (before_proc, after_proc) {
+        let cpu = c1 - c0;
+        println!(
+            "CPU/RAM: cpu_used={cpu:.2}s ({:.1}% of 1 core, {:.1}% of 8 cores) rss={:.1}MB peak_rss={:.1}MB",
+            cpu / dur * 100.0,
+            cpu / dur / 8.0 * 100.0,
+            r1 as f64 / 1024.0,
+            h1 as f64 / 1024.0,
+        );
+    }
+    if let (Some(i0), Some(i1)) = (before_io, after_io) {
+        let dr = (i1.rchar - i0.rchar) as f64 / 1024.0 / 1024.0;
+        let dw = (i1.wchar - i0.wchar) as f64 / 1024.0 / 1024.0;
+        let pr = (i1.read_bytes - i0.read_bytes) as f64 / 1024.0 / 1024.0;
+        let pw = (i1.write_bytes - i0.write_bytes) as f64 / 1024.0 / 1024.0;
+        let sr = i1.syscr - i0.syscr;
+        let sw = i1.syscw - i0.syscw;
+        println!(
+            "DISK IO: vfs_read={dr:.2}MB vfs_write={dw:.2}MB ({:.1}MB/s) phys_read={pr:.2}MB phys_write={pw:.2}MB ({:.1}MB/s) syscr={sr} syscw={sw} ({:.0} writes/s)",
+            dw / dur,
+            pw / dur,
+            sw as f64 / dur
+        );
+    }
+
+    let conn = rusqlite::Connection::open(&cfg.db_path).expect("open db for audit");
+    let bad = db::check_invariant(&conn).expect("check invariant");
+    assert!(bad.is_empty(), "SEAT INVARIANT VIOLATED: {bad:?}");
+    let total_enrollments: i64 = conn
+        .query_row("SELECT COUNT(*) FROM enrollments", [], |r| r.get(0))
+        .unwrap();
+    let total_taken: i64 = conn
+        .query_row("SELECT SUM(taken) FROM sections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total_enrollments, total_taken);
+    let mut stmt = conn
+        .prepare("SELECT outcome, COUNT(*) FROM decisions GROUP BY outcome ORDER BY COUNT(*) DESC")
+        .unwrap();
+    let outcomes: Vec<(String, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    println!("decisions: {:?}", outcomes);
+    println!("db audit: total_enrollments={total_enrollments} total_taken={total_taken} oversold=0 invariant_violations=0");
+}
+
 async fn run_sim(cfg: &Config) {
     // Verify server is up.
     let h = http_req(&cfg.addr, "GET", "/healthz", None, None)
@@ -470,8 +744,9 @@ async fn main() {
     match cfg.subcmd.as_str() {
         "seed" => seed_db(&cfg).expect("seed failed"),
         "run" => run_sim(&cfg).await,
+        "max" => run_max(&cfg).await,
         _ => {
-            eprintln!("usage: sim10k seed|run [flags]");
+            eprintln!("usage: sim10k seed|run|max [flags]");
             std::process::exit(2);
         }
     }

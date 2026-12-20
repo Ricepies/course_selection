@@ -897,4 +897,54 @@ mod tests {
         assert_eq!(enrolled.len(), 1);
         assert_eq!(enrolled[0].kind, "required");
     }
+
+    #[test]
+    fn drop_is_idempotent_and_frees_seat_for_waiting_student() {
+        let mut c = mem();
+        let sec = seed(&c, 1, 0, 1, 2, 0xFF);
+        let (s1, t) = seed_student(&c, "WaitA");
+        plan(&c, t, sec, "required");
+
+        c.execute("INSERT INTO users (username,pw_hash,role,display_name) VALUES ('waitb','x','student','WaitB')", []).unwrap();
+        let u2 = c.last_insert_rowid();
+        c.execute("INSERT INTO students (user_id,student_no,gpa) VALUES (?1,'WB1',4.0)", params![u2]).unwrap();
+        let s2 = c.last_insert_rowid();
+        c.execute("INSERT INTO student_tags VALUES (?1,?2)", params![s2, t]).unwrap();
+
+        assert_eq!(try_enroll(&mut c, s1, sec, "a1").unwrap(), Outcome::Granted);
+        assert_eq!(try_enroll(&mut c, s2, sec, "b1").unwrap(), Outcome::SoldOut);
+
+        // First drop returns the seat; second drop is a safe idempotent no-op.
+        assert!(drop_enrollment(&mut c, s1, sec).unwrap());
+        assert!(!drop_enrollment(&mut c, s1, sec).unwrap());
+        let taken: i64 = c.query_row("SELECT taken FROM sections WHERE id=?1", params![sec], |r| r.get(0)).unwrap();
+        assert_eq!(taken, 0);
+
+        // Waiting student can now take the returned seat.
+        assert_eq!(try_enroll(&mut c, s2, sec, "b2").unwrap(), Outcome::Granted);
+        assert!(check_invariant(&c).unwrap().is_empty());
+    }
+
+    #[test]
+    fn drop_frees_elective_quota_and_time_slot() {
+        let mut c = mem();
+        let e1 = seed(&c, 5, 0, 1, 2, 0xFF);
+        let e2 = seed(&c, 5, 0, 1, 2, 0xFF); // same time slot as e1
+        let (s, t) = seed_student(&c, "Quota");
+        c.execute(
+            "INSERT INTO tag_plan (tag_id, section_id, kind, quota, min_gpa) VALUES (?1, ?2, 'elective', 1, 0.0)",
+            params![t, e1],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO tag_plan (tag_id, section_id, kind, quota, min_gpa) VALUES (?1, ?2, 'elective', 1, 0.0)",
+            params![t, e2],
+        ).unwrap();
+
+        assert_eq!(try_enroll(&mut c, s, e1, "e1").unwrap(), Outcome::Granted);
+        assert_eq!(try_enroll(&mut c, s, e2, "e2").unwrap(), Outcome::QuotaExceeded { quota: 1 });
+
+        assert!(drop_enrollment(&mut c, s, e1).unwrap());
+        assert_eq!(try_enroll(&mut c, s, e2, "e2-retry").unwrap(), Outcome::Granted);
+        assert!(check_invariant(&c).unwrap().is_empty());
+    }
 }
