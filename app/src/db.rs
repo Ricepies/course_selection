@@ -10,11 +10,76 @@
 //! `formal/lean-allocator/SeatAlloc.lean`: the linearization point is the
 //! `UPDATE ... WHERE taken < capacity`.
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Serialize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub type Db = Arc<Mutex<Connection>>;
+
+/// A pool of independent read-only SQLite WAL connections.
+///
+/// In WAL mode, readers never block the writer and the writer never blocks
+/// readers. Sharing one `Mutex<Connection>` for both serialized every
+/// `GET /student` behind every `POST /enroll`, leaving 7 of 8 CPU cores idle.
+#[derive(Clone)]
+pub struct ReadPool {
+    conns: Arc<Vec<Mutex<Connection>>>,
+    next: Arc<AtomicUsize>,
+    fallback: Option<Db>,
+}
+
+impl ReadPool {
+    pub fn open(path: &str, size: usize, fallback: Db) -> rusqlite::Result<Self> {
+        if path == ":memory:" || size == 0 {
+            return Ok(Self {
+                conns: Arc::new(Vec::new()),
+                next: Arc::new(AtomicUsize::new(0)),
+                fallback: Some(fallback),
+            });
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conns = Vec::with_capacity(size);
+        for _ in 0..size {
+            let c = Connection::open_with_flags(path, flags)?;
+            c.execute_batch(
+                "PRAGMA busy_timeout = 5000;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -8000;
+                 PRAGMA query_only = ON;",
+            )?;
+            conns.push(Mutex::new(c));
+        }
+        Ok(Self {
+            conns: Arc::new(conns),
+            next: Arc::new(AtomicUsize::new(0)),
+            fallback: None,
+        })
+    }
+
+    pub fn from_single(db: Db) -> Self {
+        Self {
+            conns: Arc::new(Vec::new()),
+            next: Arc::new(AtomicUsize::new(0)),
+            fallback: Some(db),
+        }
+    }
+
+    pub fn acquire(&self) -> std::sync::MutexGuard<'_, Connection> {
+        if let Some(fb) = &self.fallback {
+            return fb.lock().unwrap();
+        }
+        let n = self.conns.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
+        // Prefer an uncontended connection before blocking on the round-robin slot.
+        for i in 0..n {
+            if let Ok(guard) = self.conns[(start + i) % n].try_lock() {
+                return guard;
+            }
+        }
+        self.conns[start].lock().unwrap()
+    }
+}
 
 pub fn open(path: &str) -> rusqlite::Result<Db> {
     let conn = Connection::open(path)?;
@@ -102,26 +167,28 @@ pub struct SectionView {
 }
 
 fn section_from_row(r: &Row) -> rusqlite::Result<SectionView> {
+    // Indexed access avoids 19 column-name string lookups per row on the hot path.
+    // Must match the column order of `SECTION_SELECT` and `enrolled_sections`.
     Ok(SectionView {
-        section_id: r.get("section_id")?,
-        course_code: r.get("course_code")?,
-        course_title: r.get("course_title")?,
-        credits: r.get("credits")?,
-        teacher: r.get("teacher")?,
-        location: r.get("location")?,
-        day: r.get("day")?,
-        period_lo: r.get("period_lo")?,
-        period_hi: r.get("period_hi")?,
-        week_lo: r.get("week_lo")?,
-        week_hi: r.get("week_hi")?,
-        weeks_odd: r.get::<_, i64>("weeks_odd")? == 1,
-        weeks_even: r.get::<_, i64>("weeks_even")? == 1,
-        week_mask: r.get::<_, i64>("week_mask")? as u64,
-        capacity: r.get("capacity")?,
-        taken: r.get("taken")?,
-        kind: r.get("kind")?,
-        quota: r.get("quota")?,
-        min_gpa: r.get("min_gpa")?,
+        section_id: r.get(0)?,
+        course_code: r.get(1)?,
+        course_title: r.get(2)?,
+        credits: r.get(3)?,
+        teacher: r.get(4)?,
+        location: r.get(5)?,
+        day: r.get(6)?,
+        period_lo: r.get(7)?,
+        period_hi: r.get(8)?,
+        week_lo: r.get(9)?,
+        week_hi: r.get(10)?,
+        weeks_odd: r.get::<_, i64>(11)? == 1,
+        weeks_even: r.get::<_, i64>(12)? == 1,
+        week_mask: r.get::<_, i64>(13)? as u64,
+        capacity: r.get(14)?,
+        taken: r.get(15)?,
+        kind: r.get(16)?,
+        quota: r.get(17)?,
+        min_gpa: r.get(18)?,
     })
 }
 
@@ -142,7 +209,7 @@ SELECT sec.id AS section_id, c.code AS course_code, c.title AS course_title,
 /// multiple tags, `required` takes precedence over `elective` (matching
 /// `try_enroll`).
 pub fn offered_sections(conn: &Connection, student_id: i64) -> rusqlite::Result<Vec<SectionView>> {
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "{SECTION_SELECT}
           WHERE tp.tag_id IN (SELECT tag_id FROM student_tags WHERE student_id = ?1)
           GROUP BY sec.id
@@ -156,7 +223,7 @@ pub fn offered_sections(conn: &Connection, student_id: i64) -> rusqlite::Result<
 
 /// Sections the student has already enrolled in.
 pub fn enrolled_sections(conn: &Connection, student_id: i64) -> rusqlite::Result<Vec<SectionView>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT sec.id AS section_id, c.code AS course_code, c.title AS course_title,
                 c.credits, t.name AS teacher, sec.location, sec.day, sec.period_lo,
                 sec.period_hi, sec.week_lo, sec.week_hi, sec.weeks_odd, sec.weeks_even,
@@ -182,15 +249,12 @@ pub fn enrolled_sections(conn: &Connection, student_id: i64) -> rusqlite::Result
 }
 
 pub fn student_gpa(conn: &Connection, student_id: i64) -> rusqlite::Result<f64> {
-    conn.query_row(
-        "SELECT gpa FROM students WHERE id = ?1",
-        params![student_id],
-        |r| r.get(0),
-    )
+    let mut stmt = conn.prepare_cached("SELECT gpa FROM students WHERE id = ?1")?;
+    stmt.query_row(params![student_id], |r| r.get(0))
 }
 
 pub fn student_tags(conn: &Connection, student_id: i64) -> rusqlite::Result<Vec<(i64, String)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT t.id, t.name FROM tags t
            JOIN student_tags st ON st.tag_id = t.id
           WHERE st.student_id = ?1 ORDER BY t.name",
@@ -204,22 +268,20 @@ pub fn student_tags(conn: &Connection, student_id: i64) -> rusqlite::Result<Vec<
 /// The effective elective quota for a student: the maximum `quota` across the
 /// elective rows of their tags. Zero means no elective requirement.
 pub fn elective_quota(conn: &Connection, student_id: i64) -> rusqlite::Result<i64> {
-    conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT COALESCE(MAX(tp.quota), 0)
            FROM tag_plan tp
           WHERE tp.kind = 'elective'
             AND tp.tag_id IN (SELECT tag_id FROM student_tags WHERE student_id = ?1)",
-        params![student_id],
-        |r| r.get(0),
-    )
+    )?;
+    stmt.query_row(params![student_id], |r| r.get(0))
 }
 
 pub fn elective_count(conn: &Connection, student_id: i64) -> rusqlite::Result<i64> {
-    conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT COUNT(*) FROM enrollments WHERE student_id = ?1 AND kind = 'elective'",
-        params![student_id],
-        |r| r.get(0),
-    )
+    )?;
+    stmt.query_row(params![student_id], |r| r.get(0))
 }
 
 // --------------------------------------------------------------- decisions
@@ -367,8 +429,8 @@ pub fn try_enroll(
     // 5. Timetable conflict against everything already held.
     let candidate = load_slot(&tx, section_id)?;
     let held = held_slots(&tx, student_id)?;
-    if let Some(idx) = crate::temporal::conflicts_with_any(&candidate.0, &held.iter().map(|h| h.0).collect::<Vec<_>>()) {
-        let o = Outcome::TimeConflict { with_code: held[idx].1.clone() };
+    if let Some((_, with_code)) = held.iter().find(|(slot, _)| candidate.0.overlaps(slot)) {
+        let o = Outcome::TimeConflict { with_code: with_code.clone() };
         log_decision(&tx, student_id, section_id, &o)?;
         tx.commit()?;
         return Ok(o);
@@ -438,7 +500,7 @@ fn load_slot(conn: &Connection, section_id: i64) -> rusqlite::Result<(crate::tem
 }
 
 fn held_slots(conn: &Connection, student_id: i64) -> rusqlite::Result<Vec<(crate::temporal::Slot, String)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT sec.day, sec.period_lo, sec.period_hi, sec.week_mask, c.code
            FROM enrollments e
            JOIN sections sec ON sec.id = e.section_id

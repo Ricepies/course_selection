@@ -33,9 +33,12 @@ async fn spawn_server(name: &str) -> TestServer {
         let mut conn = database.lock().unwrap();
         seed::seed(&mut conn).expect("seed db");
     }
+    let readers = db::ReadPool::open(db_path.to_str().unwrap(), 4, database.clone()).expect("open read pool");
     let state = Arc::new(routes::AppState {
         db: database,
+        readers,
         sessions: session::Sessions::new(),
+        auth_permits: Arc::new(tokio::sync::Semaphore::new(4)),
     });
     let app = routes::router(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

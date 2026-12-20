@@ -10,13 +10,17 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use std::sync::Arc;
 
-use crate::db::{self, Db, Outcome, SectionView};
+use crate::db::{self, Db, Outcome, ReadPool, SectionView};
 use crate::session::{self, Session, Sessions};
 use crate::views;
 
 pub struct AppState {
     pub db: Db,
+    pub readers: ReadPool,
     pub sessions: Sessions,
+    /// Bound concurrent Argon2id verifications (each uses ~19 MiB RAM and a
+    /// full core) so a login storm cannot blow up RSS or thrash L3 cache.
+    pub auth_permits: Arc<tokio::sync::Semaphore>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -109,22 +113,26 @@ struct LoginForm {
 
 async fn login_submit(State(st): State<Shared>, Form(f): Form<LoginForm>) -> Response {
     let found = {
-        let conn = st.db.lock().unwrap();
+        let conn = st.readers.acquire();
         db::find_user(&conn, &f.username).ok().flatten()
     };
     let Some((user, hash)) = found else {
         return page("Sign in", None, views::login_page(Some("No such account."))).into_response();
     };
-    if !crate::auth::verify(&f.password, &hash) {
+    let pw = f.password;
+    let permit = st.auth_permits.acquire().await.unwrap();
+    let ok = tokio::task::spawn_blocking(move || crate::auth::verify(&pw, &hash))
+        .await
+        .unwrap_or(false);
+    drop(permit);
+    if !ok {
         return page("Sign in", None, views::login_page(Some("Incorrect password."))).into_response();
     }
-    let student_id = {
-        let conn = st.db.lock().unwrap();
-        if user.role == "student" {
-            db::student_id_for_user(&conn, user.id).ok().flatten()
-        } else {
-            None
-        }
+    let student_id = if user.role == "student" {
+        let conn = st.readers.acquire();
+        db::student_id_for_user(&conn, user.id).ok().flatten()
+    } else {
+        None
     };
     let sess = Session {
         user_id: user.id,
@@ -168,16 +176,21 @@ async fn student_home(headers: HeaderMap, State(st): State<Shared>) -> Response 
     let Some(sid) = sess.student_id else {
         return redirect("/admin");
     };
-    let conn = st.db.lock().unwrap();
-    let gpa = db::student_gpa(&conn, sid).unwrap_or(0.0);
-    let tags = db::student_tags(&conn, sid).unwrap_or_default();
-    let offered = db::offered_sections(&conn, sid).unwrap_or_default();
-    let enrolled = db::enrolled_sections(&conn, sid).unwrap_or_default();
-    let quota = db::elective_quota(&conn, sid).unwrap_or(0);
-    let used = db::elective_count(&conn, sid).unwrap_or(0);
+    let (gpa, tags, offered, enrolled, quota, used) = {
+        let conn = st.readers.acquire();
+        (
+            db::student_gpa(&conn, sid).unwrap_or(0.0),
+            db::student_tags(&conn, sid).unwrap_or_default(),
+            db::offered_sections(&conn, sid).unwrap_or_default(),
+            db::enrolled_sections(&conn, sid).unwrap_or_default(),
+            db::elective_quota(&conn, sid).unwrap_or(0),
+            db::elective_count(&conn, sid).unwrap_or(0),
+        )
+    };
 
-    let required: Vec<SectionView> = offered.iter().filter(|s| s.kind == "required").cloned().collect();
-    let electives: Vec<SectionView> = offered.iter().filter(|s| s.kind == "elective").cloned().collect();
+    let (required, electives): (Vec<SectionView>, Vec<SectionView>) = offered
+        .into_iter()
+        .partition(|s| s.kind == "required");
 
     page(
         "My courses",
@@ -255,12 +268,16 @@ async fn admin_home(headers: HeaderMap, State(st): State<Shared>) -> Response {
     let Some(sess) = require_admin(&headers, &st) else {
         return redirect("/login");
     };
-    let conn = st.db.lock().unwrap();
-    let tags = load_tags(&conn);
-    let students = load_students(&conn);
-    let sections = load_sections(&conn);
-    let decisions = db::recent_decisions(&conn, 50).unwrap_or_default();
-    let invariant_bad = db::check_invariant(&conn).unwrap_or_default();
+    let (tags, students, sections, decisions, invariant_bad) = {
+        let conn = st.readers.acquire();
+        (
+            load_tags(&conn),
+            load_students(&conn),
+            load_sections(&conn),
+            db::recent_decisions(&conn, 50).unwrap_or_default(),
+            db::check_invariant(&conn).unwrap_or_default(),
+        )
+    };
     page(
         "Admin",
         Some(&sess),
@@ -390,15 +407,18 @@ async fn tag_plan(headers: HeaderMap, State(st): State<Shared>, Path(id): Path<i
     let Some(sess) = require_admin(&headers, &st) else {
         return redirect("/login");
     };
-    let conn = st.db.lock().unwrap();
-    let name: String = conn
-        .query_row("SELECT name FROM tags WHERE id=?1", [id], |r| r.get(0))
-        .unwrap_or_else(|_| "Unknown cohort".into());
-    let plan = plan_for_tag(&conn, id);
-    let courses = load_sections(&conn)
-        .into_iter()
-        .map(|(id, code, title, _t, _w, _a, _c)| (id, code, title))
-        .collect::<Vec<_>>();
+    let (name, plan, courses) = {
+        let conn = st.readers.acquire();
+        let name: String = conn
+            .query_row("SELECT name FROM tags WHERE id=?1", [id], |r| r.get(0))
+            .unwrap_or_else(|_| "Unknown cohort".into());
+        let plan = plan_for_tag(&conn, id);
+        let courses = load_sections(&conn)
+            .into_iter()
+            .map(|(id, code, title, _t, _w, _a, _c)| (id, code, title))
+            .collect::<Vec<_>>();
+        (name, plan, courses)
+    };
     page(
         "Plan",
         Some(&sess),
@@ -655,7 +675,7 @@ async fn section_update_capacity(
 // ------------------------------------------------------------ health & API
 
 async fn healthz(State(st): State<Shared>) -> Response {
-    let conn = st.db.lock().unwrap();
+    let conn = st.readers.acquire();
     match db::check_invariant(&conn) {
         Ok(bad) if bad.is_empty() => (
             StatusCode::OK,
@@ -695,7 +715,7 @@ async fn api_sections(headers: HeaderMap, State(st): State<Shared>) -> Response 
         )
             .into_response();
     };
-    let conn = st.db.lock().unwrap();
+    let conn = st.readers.acquire();
     if sess.role == "admin" {
         match db::all_sections_summary(&conn) {
             Ok(list) => Json(serde_json::json!({ "sections": list })).into_response(),
@@ -738,7 +758,7 @@ async fn api_my_schedule(headers: HeaderMap, State(st): State<Shared>) -> Respon
         )
             .into_response();
     };
-    let conn = st.db.lock().unwrap();
+    let conn = st.readers.acquire();
     match db::enrolled_sections(&conn, sid) {
         Ok(list) => {
             let total_credits: i64 = list.iter().map(|s| s.credits).sum();

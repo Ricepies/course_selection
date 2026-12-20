@@ -34,9 +34,23 @@ async fn main() {
         }
     }
 
+    let read_pool_size: usize = std::env::var("READ_POOL_SIZE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16);
+    let readers = db::ReadPool::open(&db_path, read_pool_size, database.clone())
+        .expect("open read pool");
+
+    let auth_concurrency: usize = std::env::var("AUTH_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8);
+
     let state = Arc::new(routes::AppState {
         db: database,
+        readers,
         sessions: session::Sessions::new(),
+        auth_permits: Arc::new(tokio::sync::Semaphore::new(auth_concurrency)),
     });
 
     let static_dir = std::env::var("STATIC_DIR").unwrap_or_else(|_| "static".into());
