@@ -34,9 +34,19 @@ async fn spawn_server(name: &str) -> TestServer {
         seed::seed(&mut conn).expect("seed db");
     }
     let readers = db::ReadPool::open(db_path.to_str().unwrap(), 4, database.clone()).expect("open read pool");
+    let wal_path = std::env::temp_dir().join(format!(
+        "course_select_test_{name}_{}_{}.wal",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let engine = {
+        let conn = database.lock().unwrap();
+        Arc::new(course_select::engine::Engine::from_sqlite(&conn, &wal_path).expect("init engine"))
+    };
     let state = Arc::new(routes::AppState {
         db: database,
         readers,
+        engine,
         sessions: session::Sessions::new(),
         auth_permits: Arc::new(tokio::sync::Semaphore::new(4)),
     });

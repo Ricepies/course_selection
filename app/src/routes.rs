@@ -11,12 +11,14 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 use crate::db::{self, Db, Outcome, ReadPool, SectionView};
+use crate::engine::{Engine, FastOutcome};
 use crate::session::{self, Session, Sessions};
 use crate::views;
 
 pub struct AppState {
     pub db: Db,
     pub readers: ReadPool,
+    pub engine: Arc<Engine>,
     pub sessions: Sessions,
     /// Bound concurrent Argon2id verifications (each uses ~19 MiB RAM and a
     /// full core) so a login storm cannot blow up RSS or thrash L3 cache.
@@ -90,6 +92,9 @@ pub fn router(state: Shared) -> Router {
         .route("/healthz", get(healthz))
         .route("/api/sections", get(api_sections))
         .route("/api/me/schedule", get(api_my_schedule))
+        .route("/engine/enroll", post(engine_enroll))
+        .route("/engine/drop", post(engine_drop))
+        .route("/engine/stats", get(engine_stats))
         .with_state(state)
 }
 
@@ -778,4 +783,51 @@ async fn api_my_schedule(headers: HeaderMap, State(st): State<Shared>) -> Respon
         )
             .into_response(),
     }
+}
+
+// ------------------------------------------------- parallel sharded engine
+
+async fn engine_enroll(
+    headers: HeaderMap,
+    State(st): State<Shared>,
+    Form(f): Form<EnrollForm>,
+) -> Response {
+    let Some(sess) = current(&headers, &st) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let Some(sid) = sess.student_id else {
+        return (StatusCode::FORBIDDEN, "student required").into_response();
+    };
+    let outcome = st.engine.try_enroll(sid, f.section_id);
+    let code = match outcome {
+        FastOutcome::Granted | FastOutcome::AlreadyEnrolled => StatusCode::OK,
+        FastOutcome::SoldOut | FastOutcome::TimeConflict | FastOutcome::QuotaExceeded => StatusCode::CONFLICT,
+        FastOutcome::GpaTooLow | FastOutcome::NotInPlan => StatusCode::FORBIDDEN,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    (code, outcome.as_str()).into_response()
+}
+
+async fn engine_drop(
+    headers: HeaderMap,
+    State(st): State<Shared>,
+    Form(f): Form<EnrollForm>,
+) -> Response {
+    let Some(sess) = current(&headers, &st) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let Some(sid) = sess.student_id else {
+        return (StatusCode::FORBIDDEN, "student required").into_response();
+    };
+    let outcome = st.engine.drop_enrollment(sid, f.section_id);
+    let code = match outcome {
+        FastOutcome::Dropped => StatusCode::OK,
+        FastOutcome::NotEnrolled => StatusCode::NOT_FOUND,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    (code, outcome.as_str()).into_response()
+}
+
+async fn engine_stats(State(st): State<Shared>) -> Response {
+    Json(st.engine.stats()).into_response()
 }

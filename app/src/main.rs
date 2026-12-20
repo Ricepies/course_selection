@@ -46,9 +46,16 @@ async fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8);
 
+    let wal_path = std::env::var("WAL_PATH").unwrap_or_else(|_| format!("{db_path}.engine.wal"));
+    let engine = {
+        let conn = database.lock().unwrap();
+        Arc::new(course_select::engine::Engine::from_sqlite(&conn, &wal_path).expect("init engine"))
+    };
+
     let state = Arc::new(routes::AppState {
         db: database,
         readers,
+        engine,
         sessions: session::Sessions::new(),
         auth_permits: Arc::new(tokio::sync::Semaphore::new(auth_concurrency)),
     });

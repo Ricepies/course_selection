@@ -31,14 +31,36 @@ struct SessionState {
     flash: Option<(String, String)>,
 }
 
-#[derive(Default)]
+const SESSION_SHARDS: usize = 64;
+
 pub struct Sessions {
-    inner: Mutex<HashMap<String, SessionState>>,
+    shards: Box<[Mutex<HashMap<String, SessionState>>]>,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Sessions {
     pub fn new() -> Self {
-        Self::default()
+        let shards = (0..SESSION_SHARDS)
+            .map(|_| Mutex::new(HashMap::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { shards }
+    }
+
+    #[inline]
+    fn shard_for(&self, token: &str) -> &Mutex<HashMap<String, SessionState>> {
+        let b = token.as_bytes();
+        let h = if b.len() >= 2 {
+            ((b[0] as usize) << 4) ^ (b[1] as usize)
+        } else {
+            b.first().copied().unwrap_or(0) as usize
+        };
+        &self.shards[h & (SESSION_SHARDS - 1)]
     }
 
     /// Create a session and return its token.
@@ -46,31 +68,32 @@ impl Sessions {
         let mut bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut bytes);
         let token = bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>();
-        self.inner.lock().unwrap().insert(
+        self.shard_for(&token).lock().unwrap().insert(
             token.clone(),
             SessionState { session: s, flash: None },
         );
         token
     }
 
+    #[inline]
     pub fn get(&self, token: &str) -> Option<Session> {
-        self.inner.lock().unwrap().get(token).map(|s| s.session.clone())
+        self.shard_for(token).lock().unwrap().get(token).map(|s| s.session.clone())
     }
 
     pub fn remove(&self, token: &str) {
-        self.inner.lock().unwrap().remove(token);
+        self.shard_for(token).lock().unwrap().remove(token);
     }
 
     /// Queue a one-shot message for the next page rendered for this session.
     pub fn set_flash(&self, token: &str, kind: &str, msg: String) {
-        if let Some(st) = self.inner.lock().unwrap().get_mut(token) {
+        if let Some(st) = self.shard_for(token).lock().unwrap().get_mut(token) {
             st.flash = Some((kind.to_string(), msg));
         }
     }
 
     /// Take the pending flash, if any. One-shot: cleared on read.
     pub fn take_flash(&self, token: &str) -> Option<(String, String)> {
-        self.inner
+        self.shard_for(token)
             .lock()
             .unwrap()
             .get_mut(token)
