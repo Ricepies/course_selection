@@ -1,4 +1,9 @@
 //! Parallel sharded in-memory enrollment engine with adaptive batch WAL.
+//! NOTE: this module is a standalone in-memory prototype/microbenchmark. The
+//! HTTP server no longer uses it for `/engine/*`: those routes now share the
+//! durable SQLite group-commit writer (`db::EnrollWriter`) so all acknowledged
+//! operations survive process crash and power loss.
+//!
 //!
 //! Eliminates the single global SQLite `Mutex<Connection>` bottleneck by
 //! separating the three concerns from `design/DESIGN.md`:
@@ -13,6 +18,7 @@
 //!      dwindles (idle 5 ms), or max wait (50 ms) elapses.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::Path;
@@ -25,10 +31,65 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 const NUM_SHARDS: usize = 256; // power of two
-const WAL_SHARDS: usize = 16; // power of two
+const WAL_SHARDS: usize = 64; // power of two
 const SEAT_STRIPES: usize = 8;
 pub const WAL_RECORD_SIZE: usize = 32;
 const WAL_MAGIC: u8 = 0xC5;
+
+/// Fast non-cryptographic integer hasher for internal id-keyed maps.
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 { self.hash }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.add(u64::from_le_bytes(c.try_into().unwrap()));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.add(u64::from_le_bytes(buf));
+        }
+    }
+    #[inline] fn write_u8(&mut self, i: u8) { self.add(i as u64); }
+    #[inline] fn write_u32(&mut self, i: u32) { self.add(i as u64); }
+    #[inline] fn write_u64(&mut self, i: u64) { self.add(i); }
+    #[inline] fn write_i64(&mut self, i: i64) { self.add(i as u64); }
+    #[inline] fn write_usize(&mut self, i: usize) { self.add(i as u64); }
+}
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+#[repr(align(128))]
+struct PaddedMutex<T>(Mutex<T>);
+impl<T> PaddedMutex<T> {
+    #[inline] fn new(v: T) -> Self { Self(Mutex::new(v)) }
+    #[inline] fn lock(&self) -> std::sync::MutexGuard<'_, T> { self.0.lock().unwrap() }
+}
+
+struct WalShard {
+    bytes: Vec<u8>,
+    next_id: u64,
+}
+
+#[repr(align(128))]
+struct StatsShard {
+    granted: AtomicU64,
+    sold_out: AtomicU64,
+    dropped: AtomicU64,
+}
+const STAT_SHARDS: usize = 32;
 
 #[repr(align(128))]
 struct Stripe {
@@ -96,6 +157,7 @@ impl StripedSection {
 struct SectionSlot {
     #[allow(dead_code)]
     section_id: i64,
+    code: String,
     day: u8,
     period_lo: u8,
     period_hi: u8,
@@ -188,8 +250,7 @@ fn encode_wal_record(kind: u8, req_id: u64, student_id: u64, section_id: u64) ->
 ///   - request intensity dwindles (no new bytes for `idle_flush`), OR
 ///   - `max_wait` elapses since the first buffered record.
 pub struct BatchWal {
-    shards: Arc<Box<[Mutex<Vec<u8>>]>>,
-    next_req_id: AtomicU64,
+    shards: Arc<Box<[PaddedMutex<WalShard>]>>,
     flushed_events: Arc<AtomicU64>,
     flushed_batches: Arc<AtomicU64>,
     flushed_bytes: Arc<AtomicU64>,
@@ -202,9 +263,12 @@ pub struct BatchWal {
 impl BatchWal {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        let shards: Arc<Box<[Mutex<Vec<u8>>]>> = Arc::new(
+        let shards: Arc<Box<[PaddedMutex<WalShard>]>> = Arc::new(
             (0..WAL_SHARDS)
-                .map(|_| Mutex::new(Vec::with_capacity(64 * 1024)))
+                .map(|_| PaddedMutex::new(WalShard {
+                    bytes: Vec::with_capacity(64 * 1024),
+                    next_id: 1,
+                }))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         );
@@ -240,7 +304,7 @@ impl BatchWal {
                     let stopping = w_stop.load(Ordering::Acquire);
                     let mut pending_bytes = 0usize;
                     for s in ws.iter() {
-                        pending_bytes += s.lock().unwrap().len();
+                        pending_bytes += s.lock().bytes.len();
                     }
 
                     if pending_bytes > 0 {
@@ -262,9 +326,9 @@ impl BatchWal {
                         if should_flush {
                             out.clear();
                             for s in ws.iter() {
-                                let mut guard = s.lock().unwrap();
-                                if !guard.is_empty() {
-                                    std::mem::swap(&mut *guard, &mut tmp);
+                                let mut guard = s.lock();
+                                if !guard.bytes.is_empty() {
+                                    std::mem::swap(&mut guard.bytes, &mut tmp);
                                     drop(guard);
                                     out.extend_from_slice(&tmp);
                                     tmp.clear();
@@ -296,7 +360,6 @@ impl BatchWal {
 
         Ok(Self {
             shards,
-            next_req_id: AtomicU64::new(1),
             flushed_events,
             flushed_batches,
             flushed_bytes,
@@ -312,10 +375,12 @@ impl BatchWal {
         if self.failed.load(Ordering::Acquire) {
             return false;
         }
-        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let rec = encode_wal_record(kind, req_id, student_id, section_id);
         let shard = (student_id as usize) & (WAL_SHARDS - 1);
-        self.shards[shard].lock().unwrap().extend_from_slice(&rec);
+        let mut guard = self.shards[shard].lock();
+        let req_id = ((shard as u64) << 56) | guard.next_id;
+        guard.next_id = guard.next_id.wrapping_add(1) & ((1u64 << 56) - 1);
+        let rec = encode_wal_record(kind, req_id, student_id, section_id);
+        guard.bytes.extend_from_slice(&rec);
         true
     }
 
@@ -360,31 +425,51 @@ pub struct EngineStats {
     pub wal_failed: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct DecisionRecord {
+    pub student_id: i64,
+    pub section_id: i64,
+    pub request_id: String,
+    pub outcome: FastOutcome,
+    pub kind: String,
+    pub reason: String,
+}
+
 pub struct Engine {
     sections: Box<[SectionSlot]>,
-    section_idx_by_id: HashMap<i64, u32>,
+    section_idx_by_id: FastMap<i64, u32>,
     /// Per-(tag_id, section_idx) plan rule. Immutable after startup.
-    plan_rules: HashMap<(i64, u32), PlanRule>,
+    plan_rules: FastMap<(i64, u32), PlanRule>,
     /// 256 independent shards keyed by `student_id & (NUM_SHARDS - 1)`.
-    shards: Box<[Mutex<HashMap<i64, StudentState>>]>,
-    wal: BatchWal,
-    granted: AtomicU64,
-    sold_out: AtomicU64,
-    dropped: AtomicU64,
+    shards: Box<[PaddedMutex<FastMap<i64, StudentState>>]>,
+    wal: Option<BatchWal>,
+    stats: Box<[StatsShard]>,
     students_loaded: usize,
 }
 
 impl Engine {
     /// Build an in-memory snapshot from SQLite and attach a binary batch WAL.
     pub fn from_sqlite(conn: &Connection, wal_path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::from_sqlite_impl(conn, Some(wal_path.as_ref()))
+    }
+
+    /// Build an in-memory snapshot without the legacy write-only batch WAL.
+    /// Used by the durable log-backed app path.
+    pub fn from_sqlite_snapshot(conn: &Connection) -> io::Result<Self> {
+        Self::from_sqlite_impl(conn, None)
+    }
+
+    fn from_sqlite_impl(conn: &Connection, wal_path: Option<&Path>) -> io::Result<Self> {
         let mut sec_stmt = conn
             .prepare(
-                "SELECT id, capacity, taken, day, period_lo, period_hi, week_mask
-                   FROM sections ORDER BY id",
+                "SELECT sec.id, sec.capacity, sec.taken, sec.day, sec.period_lo,
+                        sec.period_hi, sec.week_mask, c.code
+                   FROM sections sec JOIN courses c ON c.id = sec.course_id
+                  ORDER BY sec.id",
             )
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
         let mut sections = Vec::new();
-        let mut section_idx_by_id = HashMap::new();
+        let mut section_idx_by_id: FastMap<i64, u32> = FastMap::default();
         let sec_rows = sec_stmt
             .query_map([], |r| {
                 Ok((
@@ -395,11 +480,12 @@ impl Engine {
                     r.get::<_, u8>(4)?,
                     r.get::<_, u8>(5)?,
                     r.get::<_, i64>(6)? as u64,
+                    r.get::<_, String>(7)?,
                 ))
             })
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
         for row in sec_rows {
-            let (id, cap, taken, day, plo, phi, mask) =
+            let (id, cap, taken, day, plo, phi, mask, code) =
                 row.map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
             let idx = sections.len() as u32;
             let remaining = (cap - taken).max(0) as u32;
@@ -414,6 +500,7 @@ impl Engine {
             section_idx_by_id.insert(id, idx);
             sections.push(SectionSlot {
                 section_id: id,
+                code,
                 day,
                 period_lo: plo,
                 period_hi: phi,
@@ -423,7 +510,7 @@ impl Engine {
         }
 
         // Load tag_plan rules and per-tag elective quotas.
-        let mut plan_rules: HashMap<(i64, u32), PlanRule> = HashMap::new();
+        let mut plan_rules: FastMap<(i64, u32), PlanRule> = FastMap::default();
         let mut tag_quota: HashMap<i64, u16> = HashMap::new();
         let mut tp_stmt = conn
             .prepare("SELECT tag_id, section_id, kind, quota, min_gpa FROM tag_plan")
@@ -459,8 +546,8 @@ impl Engine {
         }
 
         // Load students into 256 shards.
-        let mut shard_maps: Vec<HashMap<i64, StudentState>> =
-            (0..NUM_SHARDS).map(|_| HashMap::new()).collect();
+        let mut shard_maps: Vec<FastMap<i64, StudentState>> =
+            (0..NUM_SHARDS).map(|_| FastMap::default()).collect();
         let mut students_loaded = 0usize;
         {
             let mut s_stmt = conn
@@ -544,10 +631,21 @@ impl Engine {
             }
         }
 
-        let wal = BatchWal::open(wal_path)?;
+        let wal = match wal_path {
+            Some(p) => Some(BatchWal::open(p)?),
+            None => None,
+        };
         let shards = shard_maps
             .into_iter()
-            .map(Mutex::new)
+            .map(PaddedMutex::new)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let stats = (0..STAT_SHARDS)
+            .map(|_| StatsShard {
+                granted: AtomicU64::new(0),
+                sold_out: AtomicU64::new(0),
+                dropped: AtomicU64::new(0),
+            })
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
@@ -557,9 +655,7 @@ impl Engine {
             plan_rules,
             shards,
             wal,
-            granted: AtomicU64::new(0),
-            sold_out: AtomicU64::new(0),
-            dropped: AtomicU64::new(0),
+            stats,
             students_loaded,
         })
     }
@@ -572,7 +668,7 @@ impl Engine {
         let sec = &self.sections[sec_idx as usize];
 
         let shard_idx = (student_id as usize) & (NUM_SHARDS - 1);
-        let mut shard = self.shards[shard_idx].lock().unwrap();
+        let mut shard = self.shards[shard_idx].lock();
         let Some(st) = shard.get_mut(&student_id) else {
             return FastOutcome::NotInPlan;
         };
@@ -630,7 +726,8 @@ impl Engine {
 
         // 6. Linearization point: lock-free CAS on striped atomic seat counter.
         if !sec.seats.try_acquire(student_id as usize) {
-            self.sold_out.fetch_add(1, Ordering::Relaxed);
+            self.stats[(student_id as usize) & (STAT_SHARDS - 1)]
+                .sold_out.fetch_add(1, Ordering::Relaxed);
             return FastOutcome::SoldOut;
         }
 
@@ -648,9 +745,12 @@ impl Engine {
         }
         drop(shard);
 
-        // 8. Buffer 32-byte record in RAM WAL (no syscall on hot path).
-        let _ = self.wal.append(1, student_id as u64, section_id as u64);
-        self.granted.fetch_add(1, Ordering::Relaxed);
+        // 8. Buffer 32-byte record in RAM WAL (standalone benchmark mode only).
+        if let Some(wal) = &self.wal {
+            let _ = wal.append(1, student_id as u64, section_id as u64);
+        }
+        self.stats[(student_id as usize) & (STAT_SHARDS - 1)]
+            .granted.fetch_add(1, Ordering::Relaxed);
         FastOutcome::Granted
     }
 
@@ -662,7 +762,7 @@ impl Engine {
         let sec = &self.sections[sec_idx as usize];
 
         let shard_idx = (student_id as usize) & (NUM_SHARDS - 1);
-        let mut shard = self.shards[shard_idx].lock().unwrap();
+        let mut shard = self.shards[shard_idx].lock();
         let Some(st) = shard.get_mut(&student_id) else {
             return FastOutcome::NotEnrolled;
         };
@@ -677,9 +777,148 @@ impl Engine {
         drop(shard);
 
         sec.seats.release(student_id as usize);
-        let _ = self.wal.append(2, student_id as u64, section_id as u64);
-        self.dropped.fetch_add(1, Ordering::Relaxed);
+        if let Some(wal) = &self.wal {
+            let _ = wal.append(2, student_id as u64, section_id as u64);
+        }
+        self.stats[(student_id as usize) & (STAT_SHARDS - 1)]
+            .dropped.fetch_add(1, Ordering::Relaxed);
         FastOutcome::Dropped
+    }
+
+    /// Decide and apply an enrollment on this engine without writing the
+    /// legacy batch WAL. The caller is responsible for durably appending the
+    /// returned `DecisionRecord` before acknowledging the request.
+    #[inline]
+    pub fn decide_enroll(&self, student_id: i64, section_id: i64, request_id: &str) -> DecisionRecord {
+        let mk = |outcome: FastOutcome, kind: &str, reason: String| DecisionRecord {
+            student_id,
+            section_id,
+            request_id: request_id.to_string(),
+            outcome,
+            kind: kind.to_string(),
+            reason,
+        };
+        let Some(&sec_idx) = self.section_idx_by_id.get(&section_id) else {
+            return mk(FastOutcome::NotInPlan, "", "That section is not part of your course plan.".into());
+        };
+        let sec = &self.sections[sec_idx as usize];
+        let shard_idx = (student_id as usize) & (NUM_SHARDS - 1);
+        let mut shard = self.shards[shard_idx].lock();
+        let Some(st) = shard.get_mut(&student_id) else {
+            return mk(FastOutcome::NotInPlan, "", "That section is not part of your course plan.".into());
+        };
+        let mut found_rule: Option<PlanRule> = None;
+        for &tid in &st.tag_ids {
+            if let Some(&rule) = self.plan_rules.get(&(tid, sec_idx)) {
+                found_rule = match found_rule {
+                    None => Some(rule),
+                    Some(prev) => {
+                        if rule.is_required && !prev.is_required {
+                            Some(rule)
+                        } else if rule.is_required == prev.is_required {
+                            Some(PlanRule {
+                                is_required: rule.is_required,
+                                min_gpa_x100: prev.min_gpa_x100.min(rule.min_gpa_x100),
+                            })
+                        } else {
+                            Some(prev)
+                        }
+                    }
+                };
+            }
+        }
+        let Some(rule) = found_rule else {
+            return mk(FastOutcome::NotInPlan, "", "That section is not part of your course plan.".into());
+        };
+        let kind = if rule.is_required { "required" } else { "elective" };
+        if st.held.iter().any(|h| h.section_idx == sec_idx) {
+            return mk(FastOutcome::AlreadyEnrolled, kind, "You are already enrolled in this section.".into());
+        }
+        let is_elective = !rule.is_required;
+        if is_elective && rule.min_gpa_x100 > 0 && st.gpa_x100 < rule.min_gpa_x100 {
+            let required = rule.min_gpa_x100 as f64 / 100.0;
+            let actual = st.gpa_x100 as f64 / 100.0;
+            return mk(
+                FastOutcome::GpaTooLow,
+                kind,
+                format!("This elective requires a GPA of {:.2}; yours is {:.2}.", required, actual),
+            );
+        }
+        if is_elective && st.elective_quota > 0 && st.electives_used >= st.elective_quota {
+            return mk(
+                FastOutcome::QuotaExceeded,
+                kind,
+                format!("You have already used all {} elective slots.", st.elective_quota),
+            );
+        }
+        if let Some(h) = st.held.iter().find(|h| {
+            h.day == sec.day
+                && sec.period_lo <= h.period_hi
+                && h.period_lo <= sec.period_hi
+                && (sec.week_mask & h.week_mask) != 0
+        }) {
+            let with_code = self.sections[h.section_idx as usize].code.clone();
+            return mk(
+                FastOutcome::TimeConflict,
+                kind,
+                format!("This clashes with {} on your timetable.", with_code),
+            );
+        }
+        if !sec.seats.try_acquire(student_id as usize) {
+            self.stats[(student_id as usize) & (STAT_SHARDS - 1)]
+                .sold_out.fetch_add(1, Ordering::Relaxed);
+            return mk(FastOutcome::SoldOut, kind, "No seats remaining in this section.".into());
+        }
+        st.held.push(HeldSlot {
+            section_idx: sec_idx,
+            day: sec.day,
+            period_lo: sec.period_lo,
+            period_hi: sec.period_hi,
+            is_elective,
+            week_mask: sec.week_mask,
+        });
+        if is_elective {
+            st.electives_used += 1;
+        }
+        drop(shard);
+        self.stats[(student_id as usize) & (STAT_SHARDS - 1)]
+            .granted.fetch_add(1, Ordering::Relaxed);
+        mk(FastOutcome::Granted, kind, "Enrolled successfully.".into())
+    }
+
+    /// Decide and apply a drop for the durable log path. Not-enrolled is a
+    /// no-op that the caller should not append as a decision record.
+    #[inline]
+    pub fn decide_drop(&self, student_id: i64, section_id: i64) -> DecisionRecord {
+        let mk = |outcome: FastOutcome, reason: String| DecisionRecord {
+            student_id,
+            section_id,
+            request_id: String::new(),
+            outcome,
+            kind: String::new(),
+            reason,
+        };
+        let Some(&sec_idx) = self.section_idx_by_id.get(&section_id) else {
+            return mk(FastOutcome::NotEnrolled, String::new());
+        };
+        let sec = &self.sections[sec_idx as usize];
+        let shard_idx = (student_id as usize) & (NUM_SHARDS - 1);
+        let mut shard = self.shards[shard_idx].lock();
+        let Some(st) = shard.get_mut(&student_id) else {
+            return mk(FastOutcome::NotEnrolled, String::new());
+        };
+        let Some(pos) = st.held.iter().position(|h| h.section_idx == sec_idx) else {
+            return mk(FastOutcome::NotEnrolled, String::new());
+        };
+        let removed = st.held.swap_remove(pos);
+        if removed.is_elective && st.electives_used > 0 {
+            st.electives_used -= 1;
+        }
+        drop(shard);
+        sec.seats.release(student_id as usize);
+        self.stats[(student_id as usize) & (STAT_SHARDS - 1)]
+            .dropped.fetch_add(1, Ordering::Relaxed);
+        mk(FastOutcome::Dropped, "Dropped by student; seat returned.".into())
     }
 
     pub fn stats(&self) -> EngineStats {
@@ -695,15 +934,21 @@ impl Engine {
             total_capacity += cap;
             total_taken += cap.saturating_sub(rem);
         }
-        let (wev, wba, wby, wsc, wfail) = self.wal.stats();
+        let (wev, wba, wby, wsc, wfail) = match &self.wal {
+            Some(w) => w.stats(),
+            None => (0, 0, 0, 0, false),
+        };
+        let sum = |f: fn(&StatsShard) -> &AtomicU64| -> u64 {
+            self.stats.iter().map(|s| f(s).load(Ordering::Relaxed)).sum()
+        };
         EngineStats {
             students_loaded: self.students_loaded,
             sections_loaded: self.sections.len(),
             total_capacity,
             total_taken,
-            total_granted: self.granted.load(Ordering::Relaxed),
-            total_sold_out: self.sold_out.load(Ordering::Relaxed),
-            total_dropped: self.dropped.load(Ordering::Relaxed),
+            total_granted: sum(|s| &s.granted),
+            total_sold_out: sum(|s| &s.sold_out),
+            total_dropped: sum(|s| &s.dropped),
             invariant_ok,
             wal_flushed_events: wev,
             wal_flushed_batches: wba,

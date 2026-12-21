@@ -250,10 +250,11 @@ fn print_latency(label: &str, lats_ms: &mut [f64]) {
     let sum: f64 = lats_ms.iter().sum();
     let mean = if lats_ms.is_empty() { 0.0 } else { sum / lats_ms.len() as f64 };
     println!(
-        "{label}: n={} min={:.2}ms p50={:.2}ms p95={:.2}ms p99={:.2}ms p99.9={:.2}ms max={:.2}ms mean={:.2}ms",
+        "{label}: n={} min={:.2}ms p50={:.2}ms p90={:.2}ms p95={:.2}ms p99={:.2}ms p99.9={:.2}ms max={:.2}ms mean={:.2}ms",
         lats_ms.len(),
         lats_ms.first().copied().unwrap_or(0.0),
         percentile(lats_ms, 0.50),
+        percentile(lats_ms, 0.90),
         percentile(lats_ms, 0.95),
         percentile(lats_ms, 0.99),
         percentile(lats_ms, 0.999),

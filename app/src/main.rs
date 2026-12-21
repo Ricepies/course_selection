@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use course_select::durable::DurableStore;
 use course_select::{db, routes, seed, session, views};
 use tracing_subscriber::EnvFilter;
 
@@ -46,18 +47,18 @@ async fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8);
 
-    let wal_path = std::env::var("WAL_PATH").unwrap_or_else(|_| format!("{db_path}.engine.wal"));
-    let engine = {
-        let conn = database.lock().unwrap();
-        Arc::new(course_select::engine::Engine::from_sqlite(&conn, &wal_path).expect("init engine"))
-    };
+    let log_path = std::env::var("LOG_PATH").unwrap_or_else(|_| format!("{db_path}.fastlog"));
+    let durable = Arc::new(
+        DurableStore::open(&db_path, &log_path, &database).expect("open durable store"),
+    );
 
     let state = Arc::new(routes::AppState {
         db: database,
         readers,
-        engine,
+        durable,
         sessions: session::Sessions::new(),
         auth_permits: Arc::new(tokio::sync::Semaphore::new(auth_concurrency)),
+        engine_gate: Arc::new(tokio::sync::RwLock::new(())),
     });
 
     let static_dir = std::env::var("STATIC_DIR").unwrap_or_else(|_| "static".into());
@@ -68,7 +69,8 @@ async fn main() {
         .fallback(not_found);
 
     tracing::info!("listening on http://{addr}");
-    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
+    let listen_addr: std::net::SocketAddr = addr.parse().expect("invalid ADDR (expected host:port)");
+    let listener = routes::bind_listener(listen_addr, 4096).expect("bind");
     axum::serve(listener, app).await.expect("serve");
 }
 

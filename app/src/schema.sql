@@ -7,7 +7,7 @@
 -- entering courses per student.
 
 PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
+PRAGMA synchronous = FULL;
 PRAGMA busy_timeout = 5000;
 PRAGMA temp_store = MEMORY;
 PRAGMA cache_size = -16000;
@@ -114,6 +114,9 @@ CREATE TABLE IF NOT EXISTS tag_plan (
 );
 
 CREATE INDEX IF NOT EXISTS idx_plan_tag ON tag_plan(tag_id);
+-- Effective elective quota is looked up on every enroll decision; a covering
+-- index keeps that MAX(quota) query from scanning the tag's plan rows.
+CREATE INDEX IF NOT EXISTS idx_plan_tag_kind_quota ON tag_plan(tag_id, kind, quota);
 
 -- ---------------------------------------------------------- enrollments
 
@@ -142,4 +145,10 @@ CREATE TABLE IF NOT EXISTS decisions (
     outcome     TEXT NOT NULL,
     reason      TEXT NOT NULL DEFAULT '',
     at          TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Durable log <-> SQLite apply watermark.
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );

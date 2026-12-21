@@ -80,6 +80,17 @@ impl Sessions {
         self.shard_for(token).lock().unwrap().get(token).map(|s| s.session.clone())
     }
 
+    /// Resolve a session token to its student id without cloning session fields.
+    /// Outer None = no such session; inner None = non-student session.
+    #[inline]
+    pub fn student_id_for_token(&self, token: &str) -> Option<Option<i64>> {
+        self.shard_for(token)
+            .lock()
+            .unwrap()
+            .get(token)
+            .map(|s| s.session.student_id)
+    }
+
     pub fn remove(&self, token: &str) {
         self.shard_for(token).lock().unwrap().remove(token);
     }
@@ -99,6 +110,19 @@ impl Sessions {
             .get_mut(token)
             .and_then(|st| st.flash.take())
     }
+}
+
+/// Borrow the session token out of a Cookie header without allocating.
+#[inline]
+pub fn session_cookie_str(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let raw = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let part = part.trim();
+        if let Some(rest) = part.strip_prefix("sid=") {
+            return Some(rest);
+        }
+    }
+    None
 }
 
 /// Read the session cookie out of a Cookie header.

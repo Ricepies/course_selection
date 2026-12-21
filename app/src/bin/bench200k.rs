@@ -1,8 +1,9 @@
-//! 200k-student multi-core HTTP scaling benchmark for the parallel sharded engine.
+//! 200k-student multi-core benchmark.
 //!
-//! Runs the real Axum HTTP server (`POST /engine/enroll`) on `ext4` with
-//! pre-authenticated session cookies (bypassing Argon2id login setup time) so
-//! we measure pure multi-core HTTP + sharded engine + adaptive batch WAL scaling.
+//! `http` runs the real Axum HTTP server (`POST /engine/enroll`) on `ext4`
+//! with pre-authenticated cookies; `/engine/enroll` now shares the durable
+//! SQLite group-commit writer (`WAL + synchronous=FULL`).
+//! `engine` is a standalone in-memory engine microbenchmark (not served).
 //!
 //! Usage:
 //!   taskset -c 0   bench200k --db .b200k.db --wal .b200k.wal --cores 1 --students 200000
@@ -11,11 +12,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use course_select::durable::DurableStore;
 use course_select::engine::Engine;
 use course_select::{auth, db, routes, session, temporal};
 use rusqlite::params;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 struct ProcIo {
     wchar: u64,
@@ -117,18 +119,17 @@ async fn run_mode(db_path: &str, wal_path: &str, students: usize, sections: usiz
     let _ = std::fs::remove_file(wal_path);
     let database = db::open(db_path).expect("open db");
     let readers = db::ReadPool::open(db_path, cores.max(2), database.clone()).expect("read pool");
-    let t_load = Instant::now();
-    let engine = {
-        let conn = database.lock().unwrap();
-        Arc::new(Engine::from_sqlite(&conn, wal_path).expect("load engine"))
-    };
-    println!(
-        "engine loaded {students} students in {:.2}s (rss={:.1}MB)",
-        t_load.elapsed().as_secs_f64(),
-        read_rss_mb().0
-    );
-
     if !http_mode {
+        let t_load = Instant::now();
+        let engine = {
+            let conn = database.lock().unwrap();
+            Arc::new(Engine::from_sqlite(&conn, wal_path).expect("load engine"))
+        };
+        println!(
+            "engine loaded {students} students in {:.2}s (rss={:.1}MB)",
+            t_load.elapsed().as_secs_f64(),
+            read_rss_mb().0
+        );
         // Pure multi-core engine throughput (no HTTP/TCP client sharing the same cores).
         let barrier = Arc::new(std::sync::Barrier::new(cores));
         let chunk = (students + cores - 1) / cores;
@@ -198,15 +199,21 @@ async fn run_mode(db_path: &str, wal_path: &str, students: usize, sections: usiz
         cookies.push((format!("sid={tok}"), ((i % sections) + 1) as i64));
     }
 
+    let durable = Arc::new(
+        DurableStore::open(db_path, wal_path, &database).expect("open durable store"),
+    );
+    let durable_audit = durable.clone();
+    let audit_db = database.clone();
     let state = Arc::new(routes::AppState {
         db: database,
         readers,
-        engine: engine.clone(),
+        durable,
         sessions,
         auth_permits: Arc::new(tokio::sync::Semaphore::new(cores.max(1))),
+        engine_gate: Arc::new(tokio::sync::RwLock::new(())),
     });
     let app = routes::router(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = routes::bind_listener("127.0.0.1:0".parse().unwrap(), 4096).unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -227,48 +234,85 @@ async fn run_mode(db_path: &str, wal_path: &str, students: usize, sections: usiz
             let _ = stream.set_nodelay(true);
             let mut buf = [0u8; 2048];
             let mut ok = 0u64;
+            let mut lats = Vec::with_capacity(slice.len());
             for (cookie, sec_id) in slice {
                 let body = format!("section_id={sec_id}");
                 let req = format!(
                     "POST /engine/enroll HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
                     body.len()
                 );
+                let req_t0 = Instant::now();
                 stream.write_all(req.as_bytes()).await.unwrap();
                 let n = stream.read(&mut buf).await.unwrap();
+                lats.push(req_t0.elapsed().as_secs_f64() * 1000.0);
                 if n > 0 && buf[..n].starts_with(b"HTTP/1.1 200") {
                     ok += 1;
                 }
             }
-            ok
+            (ok, lats)
         }));
     }
     let mut granted = 0u64;
+    let mut all_lats: Vec<f64> = Vec::with_capacity(students);
     for h in handles {
-        granted += h.await.unwrap();
+        let (ok, mut lats) = h.await.unwrap();
+        granted += ok;
+        all_lats.append(&mut lats);
     }
     let dur = t0.elapsed().as_secs_f64();
     let cpu = read_cpu_s() - cpu0;
+    let _ = durable_audit.flush_applied().await;
     tokio::time::sleep(Duration::from_millis(80)).await;
     let io1 = read_io();
-    let st = engine.stats();
     let (rss, hwm) = read_rss_mb();
     println!(
         "HTTP cores={cores} workers={workers} granted={granted}/{students} elapsed={dur:.3}s throughput={:.0} req/s cpu={cpu:.2}s ({:.1}% of {cores}c) rss={rss:.1}MB hwm={hwm:.1}MB",
         granted as f64 / dur,
         cpu / dur / cores as f64 * 100.0,
     );
+    if !all_lats.is_empty() {
+        all_lats.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mean = all_lats.iter().sum::<f64>() / all_lats.len() as f64;
+        let pc = |p: f64| -> f64 {
+            let idx = ((all_lats.len() - 1) as f64 * p).round() as usize;
+            all_lats[idx.min(all_lats.len() - 1)]
+        };
+        println!(
+            "  HTTP_LATENCY n={} min={:.3}ms p50={:.3}ms p90={:.3}ms p95={:.3}ms p99={:.3}ms p99.9={:.3}ms max={:.3}ms mean={:.3}ms",
+            all_lats.len(),
+            all_lats[0],
+            pc(0.50),
+            pc(0.90),
+            pc(0.95),
+            pc(0.99),
+            pc(0.999),
+            all_lats[all_lats.len() - 1],
+            mean,
+        );
+    }
+    let (bad, taken, enrollments, decisions) = {
+        let conn = audit_db.lock().unwrap();
+        let bad = db::check_invariant(&conn).unwrap_or_else(|_| vec![(-1, -1, -1)]);
+        let taken: i64 = conn
+            .query_row("SELECT COALESCE(SUM(taken), 0) FROM sections", [], |r| r.get(0))
+            .unwrap_or(0);
+        let enrollments: i64 = conn
+            .query_row("SELECT COUNT(*) FROM enrollments", [], |r| r.get(0))
+            .unwrap_or(0);
+        let decisions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM decisions", [], |r| r.get(0))
+            .unwrap_or(0);
+        (bad, taken, enrollments, decisions)
+    };
     println!(
-        "  WAL: flushed_events={} batches={} bytes={:.2}MB write_syscalls={} proc_syscw={} phys_write={:.2}MB invariant_ok={}",
-        st.wal_flushed_events,
-        st.wal_flushed_batches,
-        st.wal_flushed_bytes as f64 / 1024.0 / 1024.0,
-        st.wal_write_syscalls,
+        "  SQLITE taken={taken} enrollments={enrollments} decisions={decisions} proc_syscw={} phys_write={:.2}MB invariant_ok={}",
         io1.syscw.saturating_sub(io0.syscw),
         io1.write_bytes.saturating_sub(io0.write_bytes) as f64 / 1024.0 / 1024.0,
-        st.invariant_ok
+        bad.is_empty()
     );
-    assert_eq!(st.total_taken, granted);
-    assert!(st.invariant_ok);
+    assert_eq!(taken, granted as i64);
+    assert_eq!(enrollments, granted as i64);
+    assert!(bad.is_empty());
 }
 
 fn main() {

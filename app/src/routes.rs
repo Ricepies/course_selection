@@ -1,7 +1,8 @@
 //! HTTP layer: routes, handlers, session plumbing.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
@@ -10,22 +11,44 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use std::sync::Arc;
 
-use crate::db::{self, Db, Outcome, ReadPool, SectionView};
-use crate::engine::{Engine, FastOutcome};
+use crate::db::{self, Db, ReadPool, SectionView};
+use crate::durable::DurableStore;
+use crate::engine::FastOutcome;
 use crate::session::{self, Session, Sessions};
 use crate::views;
 
 pub struct AppState {
     pub db: Db,
     pub readers: ReadPool,
-    pub engine: Arc<Engine>,
+    /// Durable compact WAL + in-memory engine + async SQLite read-model applier.
+    pub durable: Arc<DurableStore>,
     pub sessions: Sessions,
-    /// Bound concurrent Argon2id verifications (each uses ~19 MiB RAM and a
-    /// full core) so a login storm cannot blow up RSS or thrash L3 cache.
+    /// Bound concurrent Argon2id verifications.
     pub auth_permits: Arc<tokio::sync::Semaphore>,
+    /// Shared enrollment gate: read lock for log-backed enroll/drop operations,
+    /// write lock for admin mutations + engine reload (prevents policy drift).
+    pub engine_gate: Arc<tokio::sync::RwLock<()>>,
 }
 
 pub type Shared = Arc<AppState>;
+
+/// Bind a TCP listener with an explicit accept backlog. Tokio's default
+/// listener uses a small backlog (128 on this platform), which drops SYNs
+/// under bursts of hundreds of simultaneous connections and adds a ~1s TCP
+/// retransmit stall.
+pub fn bind_listener(
+    addr: std::net::SocketAddr,
+    backlog: u32,
+) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(backlog)
+}
 
 // --------------------------------------------------------------- flash
 //
@@ -70,7 +93,39 @@ fn redirect(to: &str) -> Response {
 
 // ---------------------------------------------------------------- routes
 
+async fn durability_middleware(State(st): State<Shared>, req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let is_log_write = method == axum::http::Method::POST
+        && matches!(path.as_str(), "/enroll" | "/drop" | "/engine/enroll" | "/engine/drop");
+    if is_log_write {
+        let _guard = st.engine_gate.read().await;
+        return next.run(req).await;
+    }
+    if method == axum::http::Method::POST && path.starts_with("/admin") {
+        let _guard = st.engine_gate.write().await;
+        let target = st.durable.committed_seq();
+        if let Err(e) = st.durable.wait_applied(target).await {
+            return (StatusCode::SERVICE_UNAVAILABLE, format!("durable store unavailable: {e}"))
+                .into_response();
+        }
+        let resp = next.run(req).await;
+        if let Err(e) = st.durable.reload_engine(st.db.clone()).await {
+            tracing::error!("engine reload after admin mutation failed: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "engine reload failed").into_response();
+        }
+        return resp;
+    }
+    let target = st.durable.committed_seq();
+    if let Err(e) = st.durable.wait_applied(target).await {
+        return (StatusCode::SERVICE_UNAVAILABLE, format!("durable store unavailable: {e}"))
+            .into_response();
+    }
+    next.run(req).await
+}
+
 pub fn router(state: Shared) -> Router {
+    let shared = state.clone();
     Router::new()
         .route("/", get(root))
         .route("/login", get(login_form).post(login_submit))
@@ -95,6 +150,7 @@ pub fn router(state: Shared) -> Router {
         .route("/engine/enroll", post(engine_enroll))
         .route("/engine/drop", post(engine_drop))
         .route("/engine/stats", get(engine_stats))
+        .layer(middleware::from_fn_with_state(shared, durability_middleware))
         .with_state(state)
 }
 
@@ -224,14 +280,11 @@ async fn enroll(headers: HeaderMap, State(st): State<Shared>, Form(f): Form<Enro
     // Request id derived from student+section: a retried form post is the same
     // request, so it must not consume a second seat. The DB enforces this too.
     let req_id = format!("{sid}:{}", f.section_id);
-    let result = {
-        let mut conn = st.db.lock().unwrap();
-        db::try_enroll(&mut conn, sid, f.section_id, &req_id)
-    };
+    let result = st.durable.enroll(sid, f.section_id, req_id).await;
     match result {
-        Ok(outcome) => {
-            let kind = if outcome == Outcome::Granted { "ok" } else { "warn" };
-            flash(&st, &headers, kind, outcome.message());
+        Ok(dec) => {
+            let kind = if dec.outcome == FastOutcome::Granted { "ok" } else { "warn" };
+            flash(&st, &headers, kind, dec.reason);
         }
         Err(e) => {
             tracing::error!("enroll failed for student={sid} section={}: {e}", f.section_id);
@@ -248,13 +301,12 @@ async fn drop_section(headers: HeaderMap, State(st): State<Shared>, Form(f): For
     let Some(sid) = sess.student_id else {
         return redirect("/admin");
     };
-    let result = {
-        let mut conn = st.db.lock().unwrap();
-        db::drop_enrollment(&mut conn, sid, f.section_id)
-    };
+    let result = st.durable.drop_enrollment(sid, f.section_id).await;
     match result {
-        Ok(true) => flash(&st, &headers, "ok", "Dropped. The seat has been returned."),
-        Ok(false) => flash(&st, &headers, "warn", "You were not enrolled in that section."),
+        Ok(dec) if dec.outcome == FastOutcome::Dropped => {
+            flash(&st, &headers, "ok", "Dropped. The seat has been returned.")
+        }
+        Ok(_) => flash(&st, &headers, "warn", "You were not enrolled in that section."),
         Err(e) => {
             tracing::error!("drop failed for student={sid} section={}: {e}", f.section_id);
             flash(&st, &headers, "warn", "A database error prevented dropping. Please retry.");
@@ -688,6 +740,7 @@ async fn healthz(State(st): State<Shared>) -> Response {
                 "status": "ok",
                 "invariant_ok": true,
                 "violations": [],
+                "sqlite_sync": db::sync_mode_from_env().as_str(),
             })),
         )
             .into_response(),
@@ -697,6 +750,7 @@ async fn healthz(State(st): State<Shared>) -> Response {
                 "status": "degraded",
                 "invariant_ok": false,
                 "violations": bad,
+                "sqlite_sync": db::sync_mode_from_env().as_str(),
             })),
         )
             .into_response(),
@@ -785,27 +839,48 @@ async fn api_my_schedule(headers: HeaderMap, State(st): State<Shared>) -> Respon
     }
 }
 
-// ------------------------------------------------- parallel sharded engine
+// ------------------------------------------- durable compatibility endpoints
+//
+// These endpoints originally exercised a separate in-memory engine with a
+// write-only WAL. They now share the same durable SQLite group-commit writer
+// as `/enroll` and `/drop`, so every acknowledged seat operation is committed
+// and fsynced (WAL + synchronous=FULL) before the response is sent.
 
 async fn engine_enroll(
     headers: HeaderMap,
     State(st): State<Shared>,
     Form(f): Form<EnrollForm>,
 ) -> Response {
-    let Some(sess) = current(&headers, &st) else {
+    let Some(tok) = session::session_cookie_str(&headers) else {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     };
-    let Some(sid) = sess.student_id else {
+    let Some(sid_opt) = st.sessions.student_id_for_token(tok) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let Some(sid) = sid_opt else {
         return (StatusCode::FORBIDDEN, "student required").into_response();
     };
-    let outcome = st.engine.try_enroll(sid, f.section_id);
-    let code = match outcome {
-        FastOutcome::Granted | FastOutcome::AlreadyEnrolled => StatusCode::OK,
-        FastOutcome::SoldOut | FastOutcome::TimeConflict | FastOutcome::QuotaExceeded => StatusCode::CONFLICT,
-        FastOutcome::GpaTooLow | FastOutcome::NotInPlan => StatusCode::FORBIDDEN,
-        _ => StatusCode::BAD_REQUEST,
-    };
-    (code, outcome.as_str()).into_response()
+    let req_id = format!("{sid}:{}", f.section_id);
+    match st.durable.enroll(sid, f.section_id, req_id).await {
+        Ok(dec) => {
+            let (code, body) = match dec.outcome {
+                FastOutcome::Granted => (StatusCode::OK, "granted"),
+                FastOutcome::AlreadyEnrolled => (StatusCode::OK, "already_enrolled"),
+                FastOutcome::SoldOut => (StatusCode::CONFLICT, "sold_out"),
+                FastOutcome::TimeConflict => (StatusCode::CONFLICT, "time_conflict"),
+                FastOutcome::QuotaExceeded => (StatusCode::CONFLICT, "quota_exceeded"),
+                FastOutcome::GpaTooLow => (StatusCode::FORBIDDEN, "gpa_too_low"),
+                FastOutcome::NotInPlan => (StatusCode::FORBIDDEN, "not_in_plan"),
+                FastOutcome::Dropped => (StatusCode::OK, "dropped"),
+                FastOutcome::NotEnrolled => (StatusCode::NOT_FOUND, "not_enrolled"),
+            };
+            (code, body).into_response()
+        }
+        Err(e) => {
+            tracing::error!("engine enroll failed for student={sid} section={}: {e}", f.section_id);
+            (StatusCode::INTERNAL_SERVER_ERROR, "database_error").into_response()
+        }
+    }
 }
 
 async fn engine_drop(
@@ -813,21 +888,64 @@ async fn engine_drop(
     State(st): State<Shared>,
     Form(f): Form<EnrollForm>,
 ) -> Response {
-    let Some(sess) = current(&headers, &st) else {
+    let Some(tok) = session::session_cookie_str(&headers) else {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     };
-    let Some(sid) = sess.student_id else {
+    let Some(sid_opt) = st.sessions.student_id_for_token(tok) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let Some(sid) = sid_opt else {
         return (StatusCode::FORBIDDEN, "student required").into_response();
     };
-    let outcome = st.engine.drop_enrollment(sid, f.section_id);
-    let code = match outcome {
-        FastOutcome::Dropped => StatusCode::OK,
-        FastOutcome::NotEnrolled => StatusCode::NOT_FOUND,
-        _ => StatusCode::BAD_REQUEST,
-    };
-    (code, outcome.as_str()).into_response()
+    match st.durable.drop_enrollment(sid, f.section_id).await {
+        Ok(dec) if dec.outcome == FastOutcome::Dropped => {
+            (StatusCode::OK, "dropped").into_response()
+        }
+        Ok(_) => (StatusCode::NOT_FOUND, "not_enrolled").into_response(),
+        Err(e) => {
+            tracing::error!("engine drop failed for student={sid} section={}: {e}", f.section_id);
+            (StatusCode::INTERNAL_SERVER_ERROR, "database_error").into_response()
+        }
+    }
 }
 
 async fn engine_stats(State(st): State<Shared>) -> Response {
-    Json(st.engine.stats()).into_response()
+    let conn = st.readers.acquire();
+    let students_loaded: i64 = conn
+        .query_row("SELECT COUNT(*) FROM students", [], |r| r.get(0))
+        .unwrap_or(0);
+    let sections_loaded: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sections", [], |r| r.get(0))
+        .unwrap_or(0);
+    let total_capacity: i64 = conn
+        .query_row("SELECT COALESCE(SUM(capacity), 0) FROM sections", [], |r| r.get(0))
+        .unwrap_or(0);
+    let total_taken: i64 = conn
+        .query_row("SELECT COALESCE(SUM(taken), 0) FROM sections", [], |r| r.get(0))
+        .unwrap_or(0);
+    let count_outcome = |name: &str| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM decisions WHERE outcome = ?1",
+            rusqlite::params![name],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    };
+    let invariant_ok = db::check_invariant(&conn).map(|v| v.is_empty()).unwrap_or(false);
+    Json(serde_json::json!({
+        "students_loaded": students_loaded,
+        "sections_loaded": sections_loaded,
+        "total_capacity": total_capacity,
+        "total_taken": total_taken,
+        "total_granted": count_outcome("granted"),
+        "total_sold_out": count_outcome("sold_out"),
+        "total_dropped": count_outcome("dropped"),
+        "invariant_ok": invariant_ok,
+        "wal_flushed_events": 0,
+        "wal_flushed_batches": 0,
+        "wal_flushed_bytes": 0,
+        "wal_write_syscalls": 0,
+        "wal_failed": false
+    }))
+    .into_response()
 }

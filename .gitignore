@@ -10,6 +10,12 @@ impl/target/
 .*.aux
 .build/
 
+# TLA+ / TLC (jar is auto-downloaded, state dirs are kept out of repo)
+tla2tools.jar
+formal/tla-engine/.tla2tools.*
+formal/tla-engine/states/
+formal/tla-engine/*_TTrace_*.tla
+
 # Upstream clone (has its own git repo)
 material-web/
 

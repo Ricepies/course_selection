@@ -108,7 +108,17 @@ done
 
 echo
 echo "=============================================================="
-echo " 7. Rust: allocator unit tests"
+echo " 7. TLA+: TLC engine model check"
+echo "=============================================================="
+if ./tla-engine/run_tlc.sh 2>&1; then
+  pass "tla-engine/CourseSelect.tla + CourseSelect.cfg (TLC)"
+else
+  fail "tla-engine/CourseSelect.tla + CourseSelect.cfg (TLC)"
+fi
+
+echo
+echo "=============================================================="
+echo " 8. Rust: allocator unit tests"
 echo "=============================================================="
 if ( cd ../impl && cargo test --release --quiet ) >/dev/null 2>&1; then
   pass "impl: cargo test"

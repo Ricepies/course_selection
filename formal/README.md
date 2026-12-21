@@ -31,11 +31,54 @@ proved rather than asserted:
 | `rocq-allocator/Alloc.v` | Rocq 9.3 | the allocator invariants again, in a **different kernel** |
 | `agda-temporal/Temporal.agda` | Agda 2.8 | the temporal semantics again, **dependently typed** |
 | `z3-bmc/*.smt2` | Z3 4.16 | concurrency: no interleaving oversells; the buggy variant does |
+| `tla-engine/CourseSelect.tla` | TLC (tla2tools 1.8.0) | finite-state model check of the parallel engine design: striped seats, per-student sharding, batch WAL, and safety invariants |
 
 Two kernels for the allocator and two for the temporal logic is deliberate:
 a single checker accepting a proof cannot distinguish "the theorem is true"
 from "this checker has a bug or I mis-stated the theorem". Independent
 agreement across Lean, Rocq, and Agda is much stronger evidence.
+
+## TLA+ engine model (TLC)
+
+`tla-engine/` contains an explicit-state TLA+ model of the parallel engine
+(`CourseSelect.tla` + `CourseSelect.cfg`). TLC exhaustively explores the
+reachable states of the model under the finite constants and bounds in the
+config/specification and checks every `INVARIANT` listed there — for the
+shipped config, the no-oversell, seat-conservation, quota, type, and progress
+shadow invariants — plus any deadlock. If extra negative-control configs
+(`*buggy*`, `*bad*`, `*negative*`, `*broken*`, or `*control*` `.cfg` files)
+are present next to the default spec, the wrapper runs them too and requires
+each to produce a real violation, so a green run is evidence the model can
+express failures rather than that the invariant is vacuous.
+
+TLC is a bounded model checker, not a theorem prover. A successful run proves
+the invariants for **that finite instance and whatever bounds are encoded in
+the spec** (for example the small constant sets in `CourseSelect.cfg` and any
+bounded counters/sequences or `VIEW` projection), not for arbitrary numbers of
+students, sections, stripes, capacities, or unbounded WAL lengths. If the spec
+leaves state unbounded, TLC will not terminate; the wrapper reports that as a
+timeout failure. The unbounded safety arguments remain the Lean/Rocq proofs
+above.
+
+Run it through the unified script (step 7) or directly:
+
+```bash
+./tla-engine/run_tlc.sh                         # CourseSelect.tla + .cfg
+./tla-engine/run_tlc.sh MySpec.tla [MySpec.cfg] # explicit spec/config
+TLC_TIMEOUT=300 ./tla-engine/run_tlc.sh         # per-run timeout (s), default 120
+TLA2TOOLS_JAR=/path/to/tla2tools.jar ./tla-engine/run_tlc.sh
+TLC_RUN_NEGATIVE=0 ./tla-engine/run_tlc.sh      # skip negative controls
+```
+
+Requirements: a Java runtime (tested with Java 27) and `tla2tools.jar`
+v1.8.0. The jar is not committed; `run_tlc.sh` looks in `$TLA2TOOLS_JAR`,
+`tla-engine/tla2tools.jar`, then `~/.cache/tla2tools/tla2tools.jar`
+(respecting `XDG_CACHE_HOME`). If missing, it downloads the jar from the TLA+
+GitHub release, falling back to the GitHub API asset endpoint, verifies it,
+and caches it. Once cached (or pointed to by `TLA2TOOLS_JAR`), the script runs
+fully offline. TLC runs in a temporary directory, so `states/` and trace files
+never pollute the repository. The wrapper exits non-zero on timeout, solver
+error, or invariant violation.
 
 ## Axiom footprints
 
@@ -79,13 +122,18 @@ formalisation exists to catch: the original claim looked obviously true.
 
 ## What is NOT proved
 
-- **No refinement from Rust to the Lean model.** The proofs concern an abstract
-  model. That the Rust in `../impl/` implements that model is established by
-  review and tests, not by proof. Verus or Iris would close this gap.
+- **No refinement from Rust to the Lean/TLA+ model.** The proofs concern an
+  abstract model. That the Rust in `../impl/` (or the engine in `../app/`)
+  implements that model is established by review and tests, not by proof.
+  Verus or Iris would close this gap.
 - **No liveness / lock-freedom.** `progress` is the safety shadow: a free seat
-  implies *some* stripe is enabled. It is not a fairness-aware progress theorem.
+  implies *some* stripe is enabled. It is not a fairness-aware progress theorem,
+  and TLC only checks liveness properties if the config explicitly lists
+  `PROPERTIES` (the shipped config checks safety invariants, not fairness).
 - **No performance claim.** Striping and group commit are measured
   (`../impl/`), not proved.
 - **Bounded model checks are bounded.** Z3 explores K=3 stripes, C=2 seats,
-  12 steps. That is a bug-finding tool, not a proof for all parameters; the
-  unbounded statement is the Lean/Rocq theorem.
+  12 steps. TLC checks only the finite constants/bounds in the selected
+  `.cfg`/spec; it is exhaustive for that finite model, but not a proof for all
+  parameters or unbounded sequences. Both are bug-finding/sanity checks; the
+  unbounded safety statement is the Lean/Rocq theorem.

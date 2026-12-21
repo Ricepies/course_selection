@@ -1,0 +1,32 @@
+services:
+  app:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    image: course-select:latest
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      ADDR: 0.0.0.0:8080
+      DB_PATH: /data/course_select.db
+      STATIC_DIR: /app/static
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - course-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/8080 &&
+          printf 'GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 &&
+          grep -q '200 OK' <&3
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  course-data:

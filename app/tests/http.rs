@@ -12,6 +12,7 @@ use course_select::{db, routes, seed, session};
 struct TestServer {
     addr: String,
     _db_path: std::path::PathBuf,
+    _log_path: std::path::PathBuf,
 }
 
 impl Drop for TestServer {
@@ -19,6 +20,7 @@ impl Drop for TestServer {
         let _ = std::fs::remove_file(&self._db_path);
         let _ = std::fs::remove_file(format!("{}-wal", self._db_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", self._db_path.display()));
+        let _ = std::fs::remove_file(&self._log_path);
     }
 }
 
@@ -34,29 +36,34 @@ async fn spawn_server(name: &str) -> TestServer {
         seed::seed(&mut conn).expect("seed db");
     }
     let readers = db::ReadPool::open(db_path.to_str().unwrap(), 4, database.clone()).expect("open read pool");
-    let wal_path = std::env::temp_dir().join(format!(
-        "course_select_test_{name}_{}_{}.wal",
+    let log_path = std::env::temp_dir().join(format!(
+        "course_select_test_{name}_{}_{}.fastlog",
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
-    let engine = {
-        let conn = database.lock().unwrap();
-        Arc::new(course_select::engine::Engine::from_sqlite(&conn, &wal_path).expect("init engine"))
-    };
+    let durable = Arc::new(
+        course_select::durable::DurableStore::open(
+            db_path.to_str().unwrap(),
+            log_path.to_str().unwrap(),
+            &database,
+        )
+        .expect("open durable store"),
+    );
     let state = Arc::new(routes::AppState {
         db: database,
         readers,
-        engine,
+        durable,
         sessions: session::Sessions::new(),
         auth_permits: Arc::new(tokio::sync::Semaphore::new(4)),
+        engine_gate: Arc::new(tokio::sync::RwLock::new(())),
     });
     let app = routes::router(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = routes::bind_listener("127.0.0.1:0".parse().unwrap(), 1024).expect("bind");
     let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    TestServer { addr, _db_path: db_path }
+    TestServer { addr, _db_path: db_path, _log_path: log_path }
 }
 
 struct Resp {
@@ -438,4 +445,43 @@ async fn concurrent_enroll_never_oversells() {
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+}
+
+#[tokio::test]
+async fn engine_endpoints_use_durable_sqlite_path() {
+    let srv = spawn_server("engine_durable").await;
+    let (_lr, cookie) = login(&srv.addr, "alice", "student123").await;
+
+    let en = request(&srv.addr, "POST", "/engine/enroll", Some(&cookie), Some("section_id=1")).await;
+    assert_eq!(en.status, 200);
+    assert_eq!(en.body, "granted");
+
+    // Retry is idempotent and does not consume a second seat.
+    let dup = request(&srv.addr, "POST", "/engine/enroll", Some(&cookie), Some("section_id=1")).await;
+    assert_eq!(dup.status, 200);
+    assert_eq!(dup.body, "already_enrolled");
+
+    // The grant is visible through the SQLite-backed schedule API.
+    let sched = request(&srv.addr, "GET", "/api/me/schedule", Some(&cookie), None).await;
+    assert_eq!(sched.status, 200);
+    let sj: serde_json::Value = serde_json::from_str(&sched.body).unwrap();
+    assert_eq!(sj["enrolled"].as_array().unwrap().len(), 1);
+    assert_eq!(sj["total_credits"], 4);
+
+    let st = request(&srv.addr, "GET", "/engine/stats", None, None).await;
+    assert_eq!(st.status, 200);
+    let stj: serde_json::Value = serde_json::from_str(&st.body).unwrap();
+    assert_eq!(stj["invariant_ok"], true);
+    assert!(stj["total_taken"].as_i64().unwrap() >= 1);
+
+    let dr = request(&srv.addr, "POST", "/engine/drop", Some(&cookie), Some("section_id=1")).await;
+    assert_eq!(dr.status, 200);
+    assert_eq!(dr.body, "dropped");
+    let dr2 = request(&srv.addr, "POST", "/engine/drop", Some(&cookie), Some("section_id=1")).await;
+    assert_eq!(dr2.status, 404);
+    assert_eq!(dr2.body, "not_enrolled");
+
+    let sched2 = request(&srv.addr, "GET", "/api/me/schedule", Some(&cookie), None).await;
+    let sj2: serde_json::Value = serde_json::from_str(&sched2.body).unwrap();
+    assert_eq!(sj2["enrolled"].as_array().unwrap().len(), 0);
 }
