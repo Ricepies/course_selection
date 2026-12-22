@@ -486,3 +486,50 @@ async fn engine_endpoints_use_durable_sqlite_path() {
     let sj2: serde_json::Value = serde_json::from_str(&sched2.body).unwrap();
     assert_eq!(sj2["enrolled"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn lean_api_enroll_and_drop_json() {
+    let srv = spawn_server("lean_api").await;
+
+    // Unauthenticated returns 401 JSON.
+    let unauth = request(&srv.addr, "POST", "/api/enroll", None, Some("section_id=1")).await;
+    assert_eq!(unauth.status, 401);
+    let uj: serde_json::Value = serde_json::from_str(&unauth.body).unwrap();
+    assert_eq!(uj["ok"], false);
+
+    let (_lr, cookie) = login(&srv.addr, "alice", "student123").await;
+
+    // Enroll returns lean JSON (~100 bytes instead of full HTML).
+    let en = request(&srv.addr, "POST", "/api/enroll", Some(&cookie), Some("section_id=1")).await;
+    assert_eq!(en.status, 200);
+    assert!(en.body.len() < 200, "unexpectedly large response: {}", en.body.len());
+    let ej: serde_json::Value = serde_json::from_str(&en.body).unwrap();
+    assert_eq!(ej["ok"], true);
+    assert_eq!(ej["outcome"], "granted");
+    assert_eq!(ej["section_id"], 1);
+
+    // Retry is idempotent.
+    let re = request(&srv.addr, "POST", "/api/enroll", Some(&cookie), Some("section_id=1")).await;
+    assert_eq!(re.status, 200);
+    let rj: serde_json::Value = serde_json::from_str(&re.body).unwrap();
+    assert_eq!(rj["outcome"], "already_enrolled");
+
+    // Drop returns lean JSON and frees seat.
+    let dr = request(&srv.addr, "POST", "/api/drop", Some(&cookie), Some("section_id=1")).await;
+    assert_eq!(dr.status, 200);
+    let dj: serde_json::Value = serde_json::from_str(&dr.body).unwrap();
+    assert_eq!(dj["ok"], true);
+    assert_eq!(dj["outcome"], "dropped");
+
+    // Double-drop returns 404.
+    let nd = request(&srv.addr, "POST", "/api/drop", Some(&cookie), Some("section_id=1")).await;
+    assert_eq!(nd.status, 404);
+    let nj: serde_json::Value = serde_json::from_str(&nd.body).unwrap();
+    assert_eq!(nj["outcome"], "not_enrolled");
+
+    // Student page still displays Min GPA for gated elective PH101.
+    let page = request(&srv.addr, "GET", "/student", Some(&cookie), None).await;
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("Min GPA"));
+    assert!(page.body.contains("3.00"));
+}

@@ -100,7 +100,10 @@ async fn durability_middleware(State(st): State<Shared>, req: Request, next: Nex
     let path = req.uri().path().to_string();
     let method = req.method().clone();
     let is_log_write = method == axum::http::Method::POST
-        && matches!(path.as_str(), "/enroll" | "/drop" | "/engine/enroll" | "/engine/drop");
+        && matches!(
+            path.as_str(),
+            "/enroll" | "/drop" | "/engine/enroll" | "/engine/drop" | "/api/enroll" | "/api/drop"
+        );
     if is_log_write {
         let _guard = st.engine_gate.read().await;
         return next.run(req).await;
@@ -166,6 +169,8 @@ pub fn router(state: Shared) -> Router {
         .route("/healthz", get(healthz))
         .route("/api/sections", get(api_sections))
         .route("/api/me/schedule", get(api_my_schedule))
+        .route("/api/enroll", post(api_enroll))
+        .route("/api/drop", post(api_drop))
         .route("/engine/enroll", post(engine_enroll))
         .route("/engine/drop", post(engine_drop))
         .route("/engine/stats", get(engine_stats))
@@ -894,6 +899,132 @@ async fn api_my_schedule(headers: HeaderMap, State(st): State<Shared>) -> Respon
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+async fn api_enroll(
+    headers: HeaderMap,
+    State(st): State<Shared>,
+    Form(f): Form<EnrollForm>,
+) -> Response {
+    let Some(tok) = session::session_cookie_str(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "outcome": "unauthorized" })),
+        )
+            .into_response();
+    };
+    let Some(sid_opt) = st.sessions.student_id_for_token(tok) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "outcome": "unauthorized" })),
+        )
+            .into_response();
+    };
+    let Some(sid) = sid_opt else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "outcome": "student_required" })),
+        )
+            .into_response();
+    };
+    let req_id = format!("{sid}:{}", f.section_id);
+    match st.durable.enroll(sid, f.section_id, req_id).await {
+        Ok(dec) => {
+            st.sessions.set_last_write_seq(tok, dec.seq);
+            let (code, ok) = match dec.outcome {
+                FastOutcome::Granted => (StatusCode::OK, true),
+                FastOutcome::AlreadyEnrolled => (StatusCode::OK, true),
+                FastOutcome::SoldOut | FastOutcome::TimeConflict | FastOutcome::QuotaExceeded => {
+                    (StatusCode::CONFLICT, false)
+                }
+                FastOutcome::GpaTooLow | FastOutcome::NotInPlan => (StatusCode::FORBIDDEN, false),
+                FastOutcome::Dropped => (StatusCode::OK, true),
+                FastOutcome::NotEnrolled => (StatusCode::NOT_FOUND, false),
+            };
+            (
+                code,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(serde_json::json!({
+                    "ok": ok,
+                    "outcome": dec.outcome.as_str(),
+                    "section_id": f.section_id,
+                    "reason": dec.reason,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!("api enroll failed for student={sid} section={}: {e}", f.section_id);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "outcome": "database_error" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn api_drop(
+    headers: HeaderMap,
+    State(st): State<Shared>,
+    Form(f): Form<EnrollForm>,
+) -> Response {
+    let Some(tok) = session::session_cookie_str(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "outcome": "unauthorized" })),
+        )
+            .into_response();
+    };
+    let Some(sid_opt) = st.sessions.student_id_for_token(tok) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "outcome": "unauthorized" })),
+        )
+            .into_response();
+    };
+    let Some(sid) = sid_opt else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "outcome": "student_required" })),
+        )
+            .into_response();
+    };
+    match st.durable.drop_enrollment(sid, f.section_id).await {
+        Ok(dec) if dec.outcome == FastOutcome::Dropped => {
+            st.sessions.set_last_write_seq(tok, dec.seq);
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(serde_json::json!({
+                    "ok": true,
+                    "outcome": "dropped",
+                    "section_id": f.section_id,
+                    "reason": "Dropped. The seat has been returned.",
+                })),
+            )
+                .into_response()
+        }
+        Ok(_) => (
+            StatusCode::NOT_FOUND,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "ok": false,
+                "outcome": "not_enrolled",
+                "section_id": f.section_id,
+                "reason": "You were not enrolled in that section.",
+            })),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!("api drop failed for student={sid} section={}: {e}", f.section_id);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "outcome": "database_error" })),
+            )
+                .into_response()
+        }
     }
 }
 

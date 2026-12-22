@@ -42,8 +42,8 @@ pub struct CachedSection {
     pub period_hi: u8,
     /// `<md-outlined-card ...><div class="card-head">...` up to the badge.
     pub html_before_badge: String,
-    /// `</div><dl class="meta">...</dl><div class="card-foot">` up to the button.
-    pub html_before_action: String,
+    /// `</div><dl class="meta">...</dl>` up to optional Min GPA / `<div class="card-foot">`.
+    pub html_meta_prefix: String,
     /// Pre-rendered drop form HTML for this section.
     pub html_drop_btn: String,
     /// Pre-rendered enabled enroll form HTML for this section.
@@ -57,6 +57,7 @@ pub struct TagPlanItem {
     pub sec_idx: usize,
     pub is_required: bool,
     pub quota: i64,
+    pub min_gpa: f64,
 }
 
 pub struct CatalogSnapshot {
@@ -122,17 +123,17 @@ impl CatalogSnapshot {
                 push_escaped(&mut html_before_badge, &title);
                 html_before_badge.push_str("</h3></div>");
 
-                let mut html_before_action = String::with_capacity(256);
-                html_before_action.push_str("</div><dl class=\"meta\"><div><dt>Teacher</dt><dd>");
-                push_escaped(&mut html_before_action, &teacher);
+                let mut html_meta_prefix = String::with_capacity(256);
+                html_meta_prefix.push_str("</div><dl class=\"meta\"><div><dt>Teacher</dt><dd>");
+                push_escaped(&mut html_meta_prefix, &teacher);
                 let _ = write!(
-                    html_before_action,
+                    html_meta_prefix,
                     "</dd></div><div><dt>Where</dt><dd>{loc_esc}</dd></div><div><dt>When</dt><dd>"
                 );
-                push_escaped(&mut html_before_action, &when);
+                push_escaped(&mut html_meta_prefix, &when);
                 let _ = write!(
-                    html_before_action,
-                    "</dd></div><div><dt>Credits</dt><dd>{credits}</dd></div></dl><div class=\"card-foot\">"
+                    html_meta_prefix,
+                    "</dd></div><div><dt>Credits</dt><dd>{credits}</dd></div>"
                 );
 
                 let html_drop_btn = format!(
@@ -157,7 +158,7 @@ impl CatalogSnapshot {
                     period_lo: plo,
                     period_hi: phi,
                     html_before_badge,
-                    html_before_action,
+                    html_meta_prefix,
                     html_drop_btn,
                     html_enroll_btn_open,
                     html_enroll_btn_full,
@@ -180,7 +181,7 @@ impl CatalogSnapshot {
         let mut plans_by_tag: HashMap<i64, Vec<TagPlanItem>> = HashMap::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT tp.tag_id, tp.section_id, tp.kind, tp.quota
+                "SELECT tp.tag_id, tp.section_id, tp.kind, tp.quota, tp.min_gpa
                    FROM tag_plan tp
                    JOIN sections sec ON sec.id = tp.section_id
                    JOIN courses c ON c.id = sec.course_id
@@ -192,15 +193,17 @@ impl CatalogSnapshot {
                     r.get::<_, i64>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, i64>(3)?,
+                    r.get::<_, f64>(4)?,
                 ))
             })?;
             for row in rows {
-                let (tag_id, sec_id, kind, quota) = row?;
+                let (tag_id, sec_id, kind, quota, min_gpa) = row?;
                 if let Some(&sec_idx) = sec_idx_by_id.get(&sec_id) {
                     plans_by_tag.entry(tag_id).or_default().push(TagPlanItem {
                         sec_idx,
                         is_required: kind == "required",
                         quota,
+                        min_gpa,
                     });
                 }
             }
@@ -223,28 +226,38 @@ impl CatalogSnapshot {
         electives_used: i64,
     ) -> String {
         // Merge plans across the student's tags (`required` wins over `elective`).
-        let mut req_indices: Vec<usize> = Vec::new();
-        let mut elec_indices: Vec<usize> = Vec::new();
+        let mut req_items: Vec<(usize, f64)> = Vec::new();
+        let mut elec_items: Vec<(usize, f64)> = Vec::new();
         if tag_ids.len() == 1 {
             if let Some(items) = self.plans_by_tag.get(&tag_ids[0]) {
                 for item in items {
-                    if item.is_required { req_indices.push(item.sec_idx); }
-                    else { elec_indices.push(item.sec_idx); }
-                }
-            }
-        } else {
-            let mut seen: HashMap<usize, bool> = HashMap::new();
-            for tid in tag_ids {
-                if let Some(items) = self.plans_by_tag.get(tid) {
-                    for item in items {
-                        let e = seen.entry(item.sec_idx).or_insert(item.is_required);
-                        if item.is_required { *e = true; }
+                    if item.is_required {
+                        req_items.push((item.sec_idx, item.min_gpa));
+                    } else {
+                        elec_items.push((item.sec_idx, item.min_gpa));
                     }
                 }
             }
-            for (idx, is_req) in seen {
-                if is_req { req_indices.push(idx); } else { elec_indices.push(idx); }
+        } else {
+            let mut seen: HashMap<usize, (bool, f64)> = HashMap::new();
+            for tid in tag_ids {
+                if let Some(items) = self.plans_by_tag.get(tid) {
+                    for item in items {
+                        let e = seen.entry(item.sec_idx).or_insert((item.is_required, item.min_gpa));
+                        if item.is_required { e.0 = true; }
+                        if item.min_gpa < e.1 { e.1 = item.min_gpa; }
+                    }
+                }
             }
+            for (idx, (is_req, min_gpa)) in seen {
+                if is_req {
+                    req_items.push((idx, min_gpa));
+                } else {
+                    elec_items.push((idx, min_gpa));
+                }
+            }
+            req_items.sort_by(|a, b| self.sections[a.0].course_code_esc.cmp(&self.sections[b.0].course_code_esc));
+            elec_items.sort_by(|a, b| self.sections[a.0].course_code_esc.cmp(&self.sections[b.0].course_code_esc));
         }
 
         let mut enrolled_secs: Vec<&CachedSection> = Vec::with_capacity(enrolled_ids.len());
@@ -258,7 +271,7 @@ impl CatalogSnapshot {
         }
 
         let mut out = String::with_capacity(
-            1024 + (req_indices.len() + elec_indices.len()) * 580,
+            1024 + (req_items.len() + elec_items.len()) * 580,
         );
         out.push_str("<div class=\"page-head\"><div><h1 class=\"headline\">Welcome, ");
         push_escaped(&mut out, display_name);
@@ -283,7 +296,7 @@ impl CatalogSnapshot {
             out.push_str("</div>");
         }
 
-        let push_card = |out: &mut String, idx: usize| {
+        let push_card = |out: &mut String, idx: usize, is_elective: bool, min_gpa: f64| {
             let s = &self.sections[idx];
             let is_enr = enrolled_ids.contains(&s.section_id);
             let taken = taken_by_idx.get(idx).copied().unwrap_or(0);
@@ -296,7 +309,11 @@ impl CatalogSnapshot {
             } else {
                 let _ = write!(out, "<span class=\"badge\">{left} left</span>");
             }
-            out.push_str(&s.html_before_action);
+            out.push_str(&s.html_meta_prefix);
+            if is_elective && min_gpa > 0.0 {
+                let _ = write!(out, "<div><dt>Min GPA</dt><dd>{min_gpa:.2}</dd></div>");
+            }
+            out.push_str("</dl><div class=\"card-foot\">");
             if is_enr {
                 out.push_str(&s.html_drop_btn);
             } else if left <= 0 {
@@ -307,12 +324,12 @@ impl CatalogSnapshot {
         };
 
         out.push_str("<section class=\"group\"><h2 class=\"section-title\">Compulsory courses</h2>");
-        if req_indices.is_empty() {
+        if req_items.is_empty() {
             out.push_str("<p class=\"muted\">No compulsory courses are set for your cohort yet.</p>");
         }
         out.push_str("<div class=\"grid\">");
-        for idx in &req_indices {
-            push_card(&mut out, *idx);
+        for &(idx, min_gpa) in &req_items {
+            push_card(&mut out, idx, false, min_gpa);
         }
         out.push_str("</div></section>");
 
@@ -323,12 +340,12 @@ impl CatalogSnapshot {
                 "<p class=\"muted\">Choose up to {quota} electives. You have chosen {electives_used}.</p>"
             );
         }
-        if elec_indices.is_empty() {
+        if elec_items.is_empty() {
             out.push_str("<p class=\"muted\">No electives are offered for your cohort yet.</p>");
         }
         out.push_str("<div class=\"grid\">");
-        for idx in &elec_indices {
-            push_card(&mut out, *idx);
+        for &(idx, min_gpa) in &elec_items {
+            push_card(&mut out, idx, true, min_gpa);
         }
         out.push_str("</div></section>");
 
