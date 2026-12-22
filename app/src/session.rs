@@ -29,6 +29,9 @@ struct SessionState {
     /// same worker thread. A thread-local flash is silently lost under a
     /// multi-threaded runtime -- which is exactly the bug this replaced.
     flash: Option<(String, String)>,
+    /// Latest durable log sequence number written by this session (for
+    /// read-your-own-writes without forcing a global applier flush).
+    last_write_seq: u64,
 }
 
 const SESSION_SHARDS: usize = 64;
@@ -70,7 +73,7 @@ impl Sessions {
         let token = bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>();
         self.shard_for(&token).lock().unwrap().insert(
             token.clone(),
-            SessionState { session: s, flash: None },
+            SessionState { session: s, flash: None, last_write_seq: 0 },
         );
         token
     }
@@ -109,6 +112,23 @@ impl Sessions {
             .unwrap()
             .get_mut(token)
             .and_then(|st| st.flash.take())
+    }
+
+    pub fn set_last_write_seq(&self, token: &str, seq: u64) {
+        if let Some(st) = self.shard_for(token).lock().unwrap().get_mut(token) {
+            if seq > st.last_write_seq {
+                st.last_write_seq = seq;
+            }
+        }
+    }
+
+    pub fn last_write_seq(&self, token: &str) -> u64 {
+        self.shard_for(token)
+            .lock()
+            .unwrap()
+            .get(token)
+            .map(|st| st.last_write_seq)
+            .unwrap_or(0)
     }
 }
 

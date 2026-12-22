@@ -63,11 +63,18 @@ pub struct DecisionResult {
     pub outcome: FastOutcome,
     pub reason: String,
     pub kind: String,
+    pub seq: u64,
+}
+
+impl DecisionResult {
+    fn from_record(d: DecisionRecord, seq: u64) -> Self {
+        Self { outcome: d.outcome, reason: d.reason, kind: d.kind, seq }
+    }
 }
 
 impl From<DecisionRecord> for DecisionResult {
     fn from(d: DecisionRecord) -> Self {
-        Self { outcome: d.outcome, reason: d.reason, kind: d.kind }
+        Self { outcome: d.outcome, reason: d.reason, kind: d.kind, seq: 0 }
     }
 }
 
@@ -332,24 +339,34 @@ fn checksum(data: &[u8]) -> u32 {
     h
 }
 
-fn encode_record(seq: u64, rec: &DecisionRecord) -> Vec<u8> {
+/// Encode a framed record directly into `frame` (zero extra heap allocations).
+fn encode_record_into(frame: &mut Vec<u8>, seq: u64, rec: &DecisionRecord) {
     let outcome = rec.outcome.as_str().as_bytes();
     let kind = rec.kind.as_bytes();
     let reason = rec.reason.as_bytes();
     let req = rec.request_id.as_bytes();
-    let mut payload = Vec::with_capacity(16 + 8 + outcome.len() + kind.len() + reason.len() + req.len());
-    payload.extend_from_slice(&rec.student_id.to_le_bytes());
-    payload.extend_from_slice(&rec.section_id.to_le_bytes());
-    for part in [outcome, kind, reason, req] {
-        payload.extend_from_slice(&(part.len() as u16).to_le_bytes());
-        payload.extend_from_slice(part);
-    }
-    let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
+    let payload_len = 16 + 8 + outcome.len() + kind.len() + reason.len() + req.len();
+    frame.reserve(HEADER_LEN + payload_len);
+    let header_start = frame.len();
     frame.extend_from_slice(&MAGIC.to_le_bytes());
-    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&checksum(&payload).to_le_bytes());
+    frame.extend_from_slice(&(payload_len as u32).to_le_bytes());
+    frame.extend_from_slice(&0u32.to_le_bytes()); // checksum placeholder
     frame.extend_from_slice(&seq.to_le_bytes());
-    frame.extend_from_slice(&payload);
+    let payload_start = frame.len();
+    frame.extend_from_slice(&rec.student_id.to_le_bytes());
+    frame.extend_from_slice(&rec.section_id.to_le_bytes());
+    for part in [outcome, kind, reason, req] {
+        frame.extend_from_slice(&(part.len() as u16).to_le_bytes());
+        frame.extend_from_slice(part);
+    }
+    let sum = checksum(&frame[payload_start..]);
+    frame[header_start + 8..header_start + 12].copy_from_slice(&sum.to_le_bytes());
+}
+
+#[cfg(test)]
+fn encode_record(seq: u64, rec: &DecisionRecord) -> Vec<u8> {
+    let mut frame = Vec::new();
+    encode_record_into(&mut frame, seq, rec);
     frame
 }
 
@@ -556,19 +573,22 @@ fn writer_loop(
                     let rec = engine.decide_enroll(student_id, section_id, &request_id);
                     let seq = next_seq;
                     next_seq += 1;
-                    frames.extend_from_slice(&encode_record(seq, &rec));
+                    encode_record_into(&mut frames, seq, &rec);
                     last_seq = seq;
-                    replies.push((reply, Ok(DecisionResult::from(rec))));
+                    replies.push((reply, Ok(DecisionResult::from_record(rec, seq))));
                 }
                 Job::Drop { student_id, section_id, reply } => {
                     let rec = engine.decide_drop(student_id, section_id);
-                    if rec.outcome != FastOutcome::NotEnrolled {
-                        let seq = next_seq;
+                    let seq = if rec.outcome != FastOutcome::NotEnrolled {
+                        let s = next_seq;
                         next_seq += 1;
-                        frames.extend_from_slice(&encode_record(seq, &rec));
-                        last_seq = seq;
-                    }
-                    replies.push((reply, Ok(DecisionResult::from(rec))));
+                        encode_record_into(&mut frames, s, &rec);
+                        last_seq = s;
+                        s
+                    } else {
+                        last_seq
+                    };
+                    replies.push((reply, Ok(DecisionResult::from_record(rec, seq))));
                 }
                 Job::Reload { db, reply } => {
                     reloads.push((db, reply));
@@ -618,67 +638,80 @@ fn writer_loop(
     wake.notify_all();
 }
 
+fn apply_bulk_no_drop(tx: &Connection, records: &[(u64, DecisionRecord)]) -> rusqlite::Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut deltas: HashMap<i64, i64> = HashMap::new();
+    for (_, rec) in records {
+        if rec.outcome == FastOutcome::Granted {
+            *deltas.entry(rec.section_id).or_insert(0) += 1;
+        }
+    }
+    for (sec_id, delta) in deltas {
+        let mut stmt = tx.prepare_cached(
+            "UPDATE sections SET taken = taken + ?1
+              WHERE id = ?2 AND taken + ?1 <= capacity",
+        )?;
+        let n = stmt.execute(params![delta, sec_id])?;
+        if n != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(0));
+        }
+    }
+    let grants: Vec<&DecisionRecord> = records
+        .iter()
+        .filter(|(_, r)| r.outcome == FastOutcome::Granted)
+        .map(|(_, r)| r)
+        .collect();
+    for chunk in grants.chunks(512) {
+        let mut sql = String::from(
+            "INSERT INTO enrollments (student_id, section_id, kind, request_id) VALUES ",
+        );
+        let mut vals: Vec<Value> = Vec::with_capacity(chunk.len() * 4);
+        for (i, rec) in chunk.iter().enumerate() {
+            if i > 0 { sql.push(','); }
+            sql.push_str("(?,?,?,?)");
+            vals.push(Value::Integer(rec.student_id));
+            vals.push(Value::Integer(rec.section_id));
+            vals.push(Value::Text(rec.kind.clone()));
+            vals.push(Value::Text(rec.request_id.clone()));
+        }
+        tx.execute(&sql, params_from_iter(vals))?;
+    }
+    for chunk in records.chunks(1024) {
+        let mut sql = String::from(
+            "INSERT INTO decisions (student_id, section_id, outcome, reason) VALUES ",
+        );
+        let mut vals: Vec<Value> = Vec::with_capacity(chunk.len() * 4);
+        for (i, (_, rec)) in chunk.iter().enumerate() {
+            if i > 0 { sql.push(','); }
+            sql.push_str("(?,?,?,?)");
+            vals.push(Value::Integer(rec.student_id));
+            vals.push(Value::Integer(rec.section_id));
+            vals.push(Value::Text(rec.outcome.as_str().to_string()));
+            vals.push(Value::Text(rec.reason.clone()));
+        }
+        tx.execute(&sql, params_from_iter(vals))?;
+    }
+    Ok(())
+}
+
 fn apply_batch(conn: &mut Connection, records: &[(u64, DecisionRecord)]) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let has_drop = records.iter().any(|(_, r)| r.outcome == FastOutcome::Dropped);
-    if has_drop {
-        for (_, rec) in records {
+    // Preserve exact ordering around `Dropped` events while keeping contiguous
+    // non-drop runs on the aggregated bulk-insert fast path.
+    let mut start = 0usize;
+    for (i, (_, rec)) in records.iter().enumerate() {
+        if rec.outcome == FastOutcome::Dropped {
+            if start < i {
+                apply_bulk_no_drop(&tx, &records[start..i])?;
+            }
             apply_record(&tx, rec)?;
+            start = i + 1;
         }
-    } else {
-        // Fast path: aggregate seat updates per section, then bulk-insert
-        // enrollments and decisions in as few statements as possible.
-        let mut deltas: HashMap<i64, i64> = HashMap::new();
-        for (_, rec) in records {
-            if rec.outcome == FastOutcome::Granted {
-                *deltas.entry(rec.section_id).or_insert(0) += 1;
-            }
-        }
-        for (sec_id, delta) in deltas {
-            let mut stmt = tx.prepare_cached(
-                "UPDATE sections SET taken = taken + ?1
-                  WHERE id = ?2 AND taken + ?1 <= capacity",
-            )?;
-            let n = stmt.execute(params![delta, sec_id])?;
-            if n != 1 {
-                return Err(rusqlite::Error::StatementChangedRows(0));
-            }
-        }
-        let grants: Vec<&DecisionRecord> = records
-            .iter()
-            .filter(|(_, r)| r.outcome == FastOutcome::Granted)
-            .map(|(_, r)| r)
-            .collect();
-        for chunk in grants.chunks(512) {
-            let mut sql = String::from(
-                "INSERT INTO enrollments (student_id, section_id, kind, request_id) VALUES ",
-            );
-            let mut vals: Vec<Value> = Vec::with_capacity(chunk.len() * 4);
-            for (i, rec) in chunk.iter().enumerate() {
-                if i > 0 { sql.push(','); }
-                sql.push_str("(?,?,?,?)");
-                vals.push(Value::Integer(rec.student_id));
-                vals.push(Value::Integer(rec.section_id));
-                vals.push(Value::Text(rec.kind.clone()));
-                vals.push(Value::Text(rec.request_id.clone()));
-            }
-            tx.execute(&sql, params_from_iter(vals))?;
-        }
-        for chunk in records.chunks(1024) {
-            let mut sql = String::from(
-                "INSERT INTO decisions (student_id, section_id, outcome, reason) VALUES ",
-            );
-            let mut vals: Vec<Value> = Vec::with_capacity(chunk.len() * 4);
-            for (i, (_, rec)) in chunk.iter().enumerate() {
-                if i > 0 { sql.push(','); }
-                sql.push_str("(?,?,?,?)");
-                vals.push(Value::Integer(rec.student_id));
-                vals.push(Value::Integer(rec.section_id));
-                vals.push(Value::Text(rec.outcome.as_str().to_string()));
-                vals.push(Value::Text(rec.reason.clone()));
-            }
-            tx.execute(&sql, params_from_iter(vals))?;
-        }
+    }
+    if start < records.len() {
+        apply_bulk_no_drop(&tx, &records[start..])?;
     }
     let last = records.last().unwrap().0;
     set_applied_seq(&tx, last)?;

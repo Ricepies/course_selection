@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 use course_select::{db, routes, seed, session};
 
@@ -53,6 +53,7 @@ async fn spawn_server(name: &str) -> TestServer {
         db: database,
         readers,
         durable,
+        catalog_cache: Arc::new(course_select::cache::CatalogCache::new()),
         sessions: session::Sessions::new(),
         auth_permits: Arc::new(tokio::sync::Semaphore::new(4)),
         engine_gate: Arc::new(tokio::sync::RwLock::new(())),

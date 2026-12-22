@@ -56,6 +56,7 @@ async fn main() {
         db: database,
         readers,
         durable,
+        catalog_cache: Arc::new(course_select::cache::CatalogCache::new()),
         sessions: session::Sessions::new(),
         auth_permits: Arc::new(tokio::sync::Semaphore::new(auth_concurrency)),
         engine_gate: Arc::new(tokio::sync::RwLock::new(())),

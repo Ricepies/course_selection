@@ -11,6 +11,7 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use std::sync::Arc;
 
+use crate::cache::CatalogCache;
 use crate::db::{self, Db, ReadPool, SectionView};
 use crate::durable::DurableStore;
 use crate::engine::FastOutcome;
@@ -22,6 +23,8 @@ pub struct AppState {
     pub readers: ReadPool,
     /// Durable compact WAL + in-memory engine + async SQLite read-model applier.
     pub durable: Arc<DurableStore>,
+    /// Pre-rendered static HTML fragments for `GET /student` (invalidated on admin writes).
+    pub catalog_cache: Arc<CatalogCache>,
     pub sessions: Sessions,
     /// Bound concurrent Argon2id verifications.
     pub auth_permits: Arc<tokio::sync::Semaphore>,
@@ -110,16 +113,32 @@ async fn durability_middleware(State(st): State<Shared>, req: Request, next: Nex
                 .into_response();
         }
         let resp = next.run(req).await;
+        st.catalog_cache.invalidate();
         if let Err(e) = st.durable.reload_engine(st.db.clone()).await {
             tracing::error!("engine reload after admin mutation failed: {e}");
             return (StatusCode::INTERNAL_SERVER_ERROR, "engine reload failed").into_response();
         }
         return resp;
     }
-    let target = st.durable.committed_seq();
-    if let Err(e) = st.durable.wait_applied(target).await {
-        return (StatusCode::SERVICE_UNAVAILABLE, format!("durable store unavailable: {e}"))
-            .into_response();
+    // Public/auth endpoints never need to flush the SQLite applier.
+    if matches!(path.as_str(), "/healthz" | "/login" | "/logout") {
+        return next.run(req).await;
+    }
+    // Admin pages and global stats see the global committed watermark; student
+    // reads wait only for their own session's latest write (read-your-own-writes),
+    // avoiding a global flush barrier on every GET /student.
+    let target = if path.starts_with("/admin") || path == "/engine/stats" {
+        st.durable.committed_seq()
+    } else if let Some(tok) = session::session_cookie(req.headers()) {
+        st.sessions.last_write_seq(&tok)
+    } else {
+        0
+    };
+    if target > 0 {
+        if let Err(e) = st.durable.wait_applied(target).await {
+            return (StatusCode::SERVICE_UNAVAILABLE, format!("durable store unavailable: {e}"))
+                .into_response();
+        }
     }
     next.run(req).await
 }
@@ -237,32 +256,65 @@ async fn student_home(headers: HeaderMap, State(st): State<Shared>) -> Response 
     let Some(sid) = sess.student_id else {
         return redirect("/admin");
     };
-    let (gpa, tags, offered, enrolled, quota, used) = {
+    let (catalog, gpa, tag_ids, enrolled_ids, taken_by_idx, quota, used) = {
         let conn = st.readers.acquire();
-        (
-            db::student_gpa(&conn, sid).unwrap_or(0.0),
-            db::student_tags(&conn, sid).unwrap_or_default(),
-            db::offered_sections(&conn, sid).unwrap_or_default(),
-            db::enrolled_sections(&conn, sid).unwrap_or_default(),
-            db::elective_quota(&conn, sid).unwrap_or(0),
-            db::elective_count(&conn, sid).unwrap_or(0),
-        )
+        let catalog = match st.catalog_cache.get_or_load(&conn) {
+            Ok(c) => c,
+            Err(_) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "failed to load catalog").into_response();
+            }
+        };
+        let gpa = db::student_gpa(&conn, sid).unwrap_or(0.0);
+        let tag_ids: Vec<i64> = {
+            let mut stmt = conn
+                .prepare_cached("SELECT tag_id FROM student_tags WHERE student_id = ?1")
+                .unwrap();
+            stmt.query_map([sid], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap_or_default()
+        };
+        let mut enrolled_ids = Vec::with_capacity(8);
+        let mut used = 0i64;
+        {
+            let mut stmt = conn
+                .prepare_cached("SELECT section_id, kind FROM enrollments WHERE student_id = ?1")
+                .unwrap();
+            if let Ok(rows) = stmt.query_map([sid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                for row in rows.flatten() {
+                    enrolled_ids.push(row.0);
+                    if row.1 == "elective" {
+                        used += 1;
+                    }
+                }
+            };
+        }
+        let mut taken_by_idx = vec![0i64; catalog.sections.len()];
+        {
+            let mut stmt = conn.prepare_cached("SELECT id, taken FROM sections").unwrap();
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+                for row in rows.flatten() {
+                    if let Some(&idx) = catalog.sec_idx_by_id.get(&row.0) {
+                        taken_by_idx[idx] = row.1;
+                    }
+                }
+            };
+        }
+        let quota = db::elective_quota(&conn, sid).unwrap_or(0);
+        (catalog, gpa, tag_ids, enrolled_ids, taken_by_idx, quota, used)
     };
 
-    let (required, electives): (Vec<SectionView>, Vec<SectionView>) = offered
-        .into_iter()
-        .partition(|s| s.kind == "required");
-
-    page(
-        "My courses",
-        Some(&sess),
-        views::student_page(
-            flash_take(&st, &headers),
-            &sess,
-            gpa, &tags, &required, &electives, &enrolled, quota, used,
-        ),
-    )
-    .into_response()
+    let body_html = catalog.render_student_body(
+        flash_take(&st, &headers),
+        &sess.display_name,
+        gpa,
+        &tag_ids,
+        &enrolled_ids,
+        &taken_by_idx,
+        quota,
+        used,
+    );
+    page("My courses", Some(&sess), maud::PreEscaped(body_html)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -283,6 +335,9 @@ async fn enroll(headers: HeaderMap, State(st): State<Shared>, Form(f): Form<Enro
     let result = st.durable.enroll(sid, f.section_id, req_id).await;
     match result {
         Ok(dec) => {
+            if let Some(tok) = session::session_cookie(&headers) {
+                st.sessions.set_last_write_seq(&tok, dec.seq);
+            }
             let kind = if dec.outcome == FastOutcome::Granted { "ok" } else { "warn" };
             flash(&st, &headers, kind, dec.reason);
         }
@@ -304,6 +359,9 @@ async fn drop_section(headers: HeaderMap, State(st): State<Shared>, Form(f): For
     let result = st.durable.drop_enrollment(sid, f.section_id).await;
     match result {
         Ok(dec) if dec.outcome == FastOutcome::Dropped => {
+            if let Some(tok) = session::session_cookie(&headers) {
+                st.sessions.set_last_write_seq(&tok, dec.seq);
+            }
             flash(&st, &headers, "ok", "Dropped. The seat has been returned.")
         }
         Ok(_) => flash(&st, &headers, "warn", "You were not enrolled in that section."),
@@ -863,6 +921,7 @@ async fn engine_enroll(
     let req_id = format!("{sid}:{}", f.section_id);
     match st.durable.enroll(sid, f.section_id, req_id).await {
         Ok(dec) => {
+            st.sessions.set_last_write_seq(tok, dec.seq);
             let (code, body) = match dec.outcome {
                 FastOutcome::Granted => (StatusCode::OK, "granted"),
                 FastOutcome::AlreadyEnrolled => (StatusCode::OK, "already_enrolled"),
@@ -899,6 +958,7 @@ async fn engine_drop(
     };
     match st.durable.drop_enrollment(sid, f.section_id).await {
         Ok(dec) if dec.outcome == FastOutcome::Dropped => {
+            st.sessions.set_last_write_seq(tok, dec.seq);
             (StatusCode::OK, "dropped").into_response()
         }
         Ok(_) => (StatusCode::NOT_FOUND, "not_enrolled").into_response(),

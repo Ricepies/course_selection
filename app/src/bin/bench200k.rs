@@ -208,6 +208,7 @@ async fn run_mode(db_path: &str, wal_path: &str, students: usize, sections: usiz
         db: database,
         readers,
         durable,
+        catalog_cache: Arc::new(course_select::cache::CatalogCache::new()),
         sessions,
         auth_permits: Arc::new(tokio::sync::Semaphore::new(cores.max(1))),
         engine_gate: Arc::new(tokio::sync::RwLock::new(())),

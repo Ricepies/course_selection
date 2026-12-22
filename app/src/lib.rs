@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod batch;
+pub mod cache;
 pub mod db;
 pub mod durable;
 pub mod engine;
