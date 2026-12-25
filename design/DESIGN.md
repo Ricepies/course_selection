@@ -152,8 +152,8 @@ Being explicit, because a proof that overstates itself is worse than no proof.
 | `striped_refines_counter` | Lean | Striping is observationally a single counter |
 | `weekMask_spec` | Lean | The `u64` mask equals the semantic week predicate |
 | `weeksInter_iff` | Lean | Mask intersection ⟺ exists a shared week |
-| `conflictFree_cons` | Lean + Agda | Incremental check = full pairwise check |
-| `overlap_comm` | Lean + Agda | Conflict is symmetric (no order-dependent bugs) |
+| `conflictFree_cons` | Lean | Incremental check = full pairwise check |
+| `overlap_comm` | Lean | Conflict is symmetric (no order-dependent bugs) |
 | `replay_inv` / `replay_prefix_safe` | Lean | Crash at any log prefix never oversells |
 | `replay_append` | Lean | Checkpoint + incremental replay is sound |
 | `dedup_idempotent` | Lean | Retries cannot double-charge |

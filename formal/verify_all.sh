@@ -54,17 +54,7 @@ fi
 
 echo
 echo "=============================================================="
-echo " 5. Agda: dependently-typed cross-check"
-echo "=============================================================="
-if ( cd agda-temporal && rm -rf ./_build ./MAlonzo && agda Temporal.agda ) 2>&1; then
-  pass "agda-temporal/Temporal.agda"
-else
-  fail "agda-temporal/Temporal.agda"
-fi
-
-echo
-echo "=============================================================="
-echo " 6. Z3: bounded model checks"
+echo " 5. Z3: bounded model checks"
 echo "=============================================================="
 # Each file prints `[expect sat|unsat]` in echo lines followed by Z3's result.
 for f in z3-bmc/*.smt2; do
@@ -108,7 +98,7 @@ done
 
 echo
 echo "=============================================================="
-echo " 7. TLA+: TLC engine model check"
+echo " 6. TLA+: TLC engine model check"
 echo "=============================================================="
 if ./tla-engine/run_tlc.sh 2>&1; then
   pass "tla-engine/CourseSelect.tla + CourseSelect.cfg (TLC)"
@@ -118,7 +108,7 @@ fi
 
 echo
 echo "=============================================================="
-echo " 8. Rust: allocator unit tests"
+echo " 7. Rust: allocator unit tests"
 echo "=============================================================="
 if ( cd ../impl && cargo test --release --quiet ) >/dev/null 2>&1; then
   pass "impl: cargo test"

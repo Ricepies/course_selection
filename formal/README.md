@@ -29,14 +29,13 @@ proved rather than asserted:
 | `lean-temporal/Temporal.lean` | Lean 4.36 | mask ⟺ semantic weeks, conflict symmetry, incremental check |
 | `lean-recovery/Recovery.lean` | Lean 4.36 | replay safety, crash-at-prefix, checkpointing, request idempotency |
 | `rocq-allocator/Alloc.v` | Rocq 9.3 | the allocator invariants again, in a **different kernel** |
-| `agda-temporal/Temporal.agda` | Agda 2.8 | the temporal semantics again, **dependently typed** |
 | `z3-bmc/*.smt2` | Z3 4.16 | concurrency: no interleaving oversells; the buggy variant does |
 | `tla-engine/CourseSelect.tla` | TLC (tla2tools 1.8.0) | finite-state model check of the parallel engine design: striped seats, per-student sharding, batch WAL, and safety invariants |
 
-Two kernels for the allocator and two for the temporal logic is deliberate:
+Checking the allocator in two kernels, Lean and Rocq, is deliberate:
 a single checker accepting a proof cannot distinguish "the theorem is true"
 from "this checker has a bug or I mis-stated the theorem". Independent
-agreement across Lean, Rocq, and Agda is much stronger evidence.
+agreement across Lean and Rocq is much stronger evidence.
 
 ## TLA+ engine model (TLC)
 

@@ -3,7 +3,7 @@
 A high-contention course selection system combining:
 
 - **`design/`** — Architecture, linearization argument, and operations/failure analysis (`DESIGN.md`, `OPERATIONS.md`).
-- **`formal/`** — Machine-checked proofs across **Lean 4**, **Rocq**, **Agda**, and **Z3** bounded model checks (`verify_all.sh`).
+- **`formal/`** — Machine-checked proofs across **Lean 4**, **Rocq**, **Z3** bounded model checks, and **TLA+/TLC** (`verify_all.sh`).
 - **`impl/`** — Zero-dependency Rust core prototypes:
   - Lock-free striped, 128-byte cache-line-aligned seat allocator (`src/alloc.rs`).
   - Bitmask timetable conflict checking (`src/alloc.rs`).
@@ -63,7 +63,7 @@ cargo run --release --manifest-path impl/Cargo.toml --bin contention
 bash formal/verify_all.sh
 ```
 
-Requires `lean`, `coqc`, `agda`, and `z3` in `PATH`.
+Requires `lean`, `coqc`, `z3`, and `java` (for TLC) in `PATH`.
 
 ## License
 

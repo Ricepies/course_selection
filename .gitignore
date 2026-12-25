@@ -4,7 +4,6 @@ app/target/
 impl/target/
 
 # Formal verification build caches
-*.agdai
 *.vo
 *.glob
 .*.aux
